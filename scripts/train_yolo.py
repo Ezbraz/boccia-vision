@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--modelo", default="yolo26s.pt")
     parser.add_argument("--epocas", type=int, default=80)
     parser.add_argument("--imgsz", type=int, default=960)
-    parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--nome", default="treino_01")
     parser.add_argument("--seed", type=int, default=17111)
     args = parser.parse_args()

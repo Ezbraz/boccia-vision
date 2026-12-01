@@ -16,13 +16,13 @@ import uuid
 
 MODES = ('generic', 'color')
 SOURCES = ('real', 'synthetic', 'hybrid')
-SEEDS = (42, 123, 2026)
+SEEDS = (13, 18, 42, 123, 2026)
 TESTS = ('test_real', 'test_p1p2', 'test_synthetic', 'test_blue')
 OFF = dict.fromkeys(('hsv_h','hsv_s','hsv_v','degrees','translate','scale','shear',
                      'perspective','flipud','fliplr','bgr','mosaic','mixup','cutmix','copy_paste'), 0.0)
 ON = {**OFF, 'hsv_s': .15, 'hsv_v': .25, 'degrees': 5., 'translate': .05,
       'scale': .15, 'fliplr': .5}
-BASE = dict(epochs=150, patience=20, imgsz=960, batch=2, device=0, amp=False,
+BASE = dict(epochs=120, patience=20, imgsz=960, batch=2, device=0, amp=False,
             workers=0, cache=False, optimizer='AdamW', lr0=.001, lrf=.01,
             weight_decay=.0005, warmup_epochs=3., deterministic=True,
             multi_scale=0., pretrained=True, close_mosaic=0, val=True,

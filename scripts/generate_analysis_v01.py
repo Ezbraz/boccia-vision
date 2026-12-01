@@ -14,8 +14,9 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.colors import to_rgb
 from matplotlib.patches import Patch, Rectangle
-from matplotlib.ticker import MaxNLocator, PercentFormatter
+from matplotlib.ticker import MaxNLocator, PercentFormatter, ScalarFormatter
 import numpy as np
 import pandas as pd
 
@@ -244,14 +245,20 @@ def common_interval(frame):
 def temporal_summary(frame, cards):
     rows = []
     for (source, aug), cohort in grouped_cards(cards):
-        for epoch, row in frame[[card.name for card in cohort]].iterrows():
+        columns = [card.name for card in cohort]
+        absent = set(frame[columns].columns[~frame[columns].notna().any()])
+        ends = {card.name: recorded_end(card) for card in cohort}
+        for epoch, row in frame[columns].iterrows():
             values = row.dropna()
             result = statistics(values)
             seeds = [str(card.seed) for card in cohort if card.name in values]
+            missing = set(row.index[row.isna()])
+            status = ('Preliminar' if any(name in absent or epoch <= ends[name] for name in missing)
+                      else 'Cobertura variável' if missing else 'Completa')
             rows.append(dict(source=source, augmentation=aug, epoch=epoch,
                              n=len(seeds), expected=len(cohort), seeds=';'.join(seeds),
                              mean=result['mean'], sd=result['sd'],
-                             status='Completa' if len(seeds) == len(cohort) else 'Preliminar'))
+                             status=status))
     return pd.DataFrame(rows, columns=['source', 'augmentation', 'epoch', 'n', 'expected', 'seeds', 'mean', 'sd', 'status'])
 
 
@@ -264,7 +271,23 @@ def grouped_cards(cards):
 
 def history_gaps(card, column):
     recorded = {row['epoch'] for row in card.history if row.get(column) is not None}
-    return sorted(set(range(1, max((row['epoch'] for row in card.history), default=0) + 1)) - recorded)
+    return sorted(set(range(1, recorded_end(card) + 1)) - recorded)
+
+
+def recorded_end(card):
+    return card.epochs if card.epochs is not None else max((row['epoch'] for row in card.history), default=0)
+
+
+def pt_number(value, decimals=2):
+    return f'{value:.{decimals}f}'.replace('.', ',')
+
+
+class PortugueseScalarFormatter(ScalarFormatter):
+    def __call__(self, value, pos=None):
+        return super().__call__(value, pos).replace('.', ',')
+
+    def get_offset(self):
+        return super().get_offset().replace('.', ',')
 
 
 def marked(ax, x, y, seed, origin, aug, **kwargs):
@@ -290,6 +313,8 @@ def grid(ax, metric):
     if metric not in EFFICIENCY:
         ax.set_ylim(0, 100)
         ax.yaxis.set_major_formatter(PercentFormatter(100, decimals=0))
+    else:
+        ax.yaxis.set_major_formatter(PortugueseScalarFormatter())
     if metric in ('epochs', 'peak_epoch'):
         ax.yaxis.set_major_locator(MaxNLocator(integer=True))
 
@@ -318,7 +343,7 @@ def group_plot(ax, data, groups, metric, representation, seeds, *, compact=False
                    error_kw={'linewidth': 1}, zorder=2)
             # Reserve the lower edge for the numeric label when the value is near the ceiling.
             y = min(ymax * .84, max(ymax * .09, summary['mean'] - ymax * .13))
-            ax.text(x, y, f"{summary['mean']:.2f}", ha='center', va='center', fontsize=7 if compact else 9,
+            ax.text(x, y, pt_number(summary['mean']), ha='center', va='center', fontsize=8 if compact else 10,
                     bbox=dict(facecolor='white', edgecolor='none', alpha=.86, pad=1), zorder=6)
         elif len(v):
             ax.boxplot([v], positions=[x], widths=.61, patch_artist=True, showfliers=False, whis=1.5,
@@ -327,8 +352,8 @@ def group_plot(ax, data, groups, metric, representation, seeds, *, compact=False
         for point in group.itertuples():
             marked(ax, x+offsets[point.seed], point.value, point.seed, s, a)
         ax.text(x, 1.015, f'n={len(v)}' + ('*' if len(v) != len(seeds) else ''),
-                transform=ax.get_xaxis_transform(), ha='center', fontsize=7 if compact else 9)
-    ax.set_xticks(positions, [f'{SOURCES[s][0]}\n{a.upper()}' for s, a in groups], fontsize=7 if compact else 9)
+                transform=ax.get_xaxis_transform(), ha='center', fontsize=8 if compact else 10)
+    ax.set_xticks(positions, [f'{SOURCES[s][0]}\n{a.upper()}' for s, a in groups], fontsize=8 if compact else 10)
     ax.set_xlim(min(positions)-.60, max(positions)+.60)
 
 
@@ -345,7 +370,7 @@ def matrix_plot(grid_data, groups, datasets, metric, rep, variance_limit, expect
               '02.3.4': (sd, 'YlOrBr', 0, variance_limit, 'DP amostral (pp)')}
     matrix, cmap_name, low, high, unit = arrays[rep]
     cmap = plt.colormaps[cmap_name].with_extremes(bad='#E2E8F0')
-    fig, ax = plt.subplots(figsize=(10.6, 5.8), layout='constrained')
+    fig, ax = plt.subplots(figsize=(12.8, 7.2), layout='constrained')
     im = ax.pcolormesh(np.arange(shape[1]+1)-.5, np.arange(shape[0]+1)-.5, np.ma.masked_invalid(matrix),
                        cmap=cmap, vmin=low, vmax=high, shading='flat')
     ax.invert_yaxis()
@@ -353,20 +378,20 @@ def matrix_plot(grid_data, groups, datasets, metric, rep, variance_limit, expect
         value = matrix[i, j]
         annotation = '—'
         if np.isfinite(value):
-            annotation = f'{delta[i,j]:.2f}' if rep == '02.3.3' else f'{value:.2f}'
+            annotation = pt_number(delta[i,j] if rep == '02.3.3' else value)
             if rep == '02.3.2':
-                annotation += f' ± {sd[i,j]:.2f}' if np.isfinite(sd[i,j]) else ' ± —'
+                annotation += f' ± {pt_number(sd[i,j])}' if np.isfinite(sd[i,j]) else ' ± —'
             if rep == '02.3.3' and value == 0:
                 ax.add_patch(Rectangle((j-.49, i-.49), .98, .98, fill=False, lw=2, ec='#0D9488'))
-        if sizes[i, j] != expected:
-            annotation += f'\n(n={sizes[i,j]}/{expected})'
+        annotation += f'\nn={sizes[i,j]}' + (f'/{expected}' if sizes[i, j] != expected else '')
         brightness = np.dot(cmap(im.norm(value))[:3], [.21, .71, .08]) if np.isfinite(value) else 1
-        ax.text(j, i, annotation, color='white' if brightness < .48 else '#0F172A', ha='center', va='center')
+        ax.text(j, i, annotation, color='white' if brightness < .48 else '#0F172A',
+                ha='center', va='center', fontsize=11)
     ax.set_xticks(range(len(datasets)), [DATASETS[d] for d in datasets])
     ax.set_yticks(range(len(groups)), [f'{SOURCES[s][0]} {a.upper()}' for s, a in groups])
     if 'validation' in datasets and len(datasets) > 1:
         ax.axvline(datasets.index('validation')+.5, lw=2, color='white')
-    colorbar = fig.colorbar(im, ax=ax, label=unit, shrink=.82)
+    colorbar = fig.colorbar(im, ax=ax, label=unit, shrink=.82, format=PortugueseScalarFormatter())
     colorbar.solids.set_rasterized(False)
     title = {'02.3.1': 'Desempenho médio', '02.3.2': 'Média ± desvio-padrão',
              '02.3.3': 'Diferença para a melhor média', '02.3.4': 'Variabilidade entre sementes'}[rep]
@@ -376,19 +401,42 @@ def matrix_plot(grid_data, groups, datasets, metric, rep, variance_limit, expect
     return fig, f'{title} — {METRICS[metric]}', delta
 
 
-def mean_line(ax, group, color, aug, *, label, coverage=False, linestyle=None):
+def mean_line(ax, group, color, aug, *, label, linestyle=None):
     if group.empty:
         return
     x, y, sd = (group[key].to_numpy(dtype=float) for key in ('epoch', 'mean', 'sd'))
     style = linestyle or ('-' if aug == 'on' else '--')
     ax.plot(x, y, color=color, lw=2, linestyle=style, label=label)
     ax.fill_between(x, y-sd, y+sd, color=color, alpha=.14, linewidth=0)
-    if coverage:
-        change = group.n.ne(group.n.shift()) | group.seeds.ne(group.seeds.shift())
-        for row in group[change & group['mean'].notna()].itertuples():
-            ax.annotate(f'n={row.n}', (row.epoch, row.mean), xytext=(2, 4),
-                        textcoords='offset points', fontsize=7, color=color)
-        # Every count is also recorded in learning_curves_summary.csv.
+
+
+def coverage_bands(ax, summary, aug, sources, epochs, expected):
+    for position, source in enumerate(sources):
+        color = SOURCES[source][1]
+        group = summary[(summary.source == source) & (summary.augmentation == aug)]
+        counts = group.set_index('epoch').n.reindex(epochs, fill_value=0).to_numpy()
+        # Positions in both axes refer to the center of the registered epoch.
+        bounds = np.r_[0, np.flatnonzero(np.diff(counts))+1, len(counts)]
+        for start, stop in zip(bounds, bounds[1:]):
+            if stop == start:
+                continue
+            n = counts[start]
+            width = stop-start
+            left = epochs[start]-.5
+            alpha = .18 + .82*n/expected if n else 1
+            ax.broken_barh([(left, width)], (position-.37, .74),
+                           facecolors=color if n else '#E2E8F0', alpha=alpha, linewidth=0)
+            if width >= max(1, len(epochs)*.05):
+                luminance = np.dot(to_rgb(color), [.2126, .7152, .0722])*alpha + 1-alpha
+                ax.text(left+width/2, position, str(n), ha='center', va='center', fontsize=9,
+                        color='white' if n and luminance < .48 else '#0F172A')
+    ax.set_yticks(range(len(sources)), [SOURCES[s][0] for s in sources], fontsize=9)
+    ax.set_ylim(len(sources)-.5, -.5)
+    ax.tick_params(axis='y', length=0)
+    ax.spines['left'].set_visible(False)
+    ax.set_xlabel('Época registrada', fontsize=10)
+    if len(epochs):
+        ax.set_xlim(epochs[0]-.5, epochs[-1]+.5)
 
 
 def learning_plot(frame, summary, cards, metric, period, args):
@@ -396,8 +444,18 @@ def learning_plot(frame, summary, cards, metric, period, args):
     individual = period == 'individual'
     columns = [s for s in SOURCES if s in args.sources] if individual else [None]
     rows, cols = (len(augs), len(columns)) if individual else (1, len(augs))
-    fig, axes = plt.subplots(rows, cols, figsize=(12.8, 7.2), squeeze=False, sharex=True, sharey=True,
-                             layout='constrained')
+    extended = period == 'estendido'
+    if extended:
+        fig = plt.figure(figsize=(12.8, 7.2), layout='constrained')
+        grids = fig.add_gridspec(2, len(augs), height_ratios=(5, 1.3))
+        top = []
+        for j in range(len(augs)):
+            top.append(fig.add_subplot(grids[0, j], sharey=top[0] if top else None))
+        axes = np.array([top])
+        strips = [fig.add_subplot(grids[1, j], sharex=ax) for j, ax in enumerate(top)]
+    else:
+        fig, axes = plt.subplots(rows, cols, figsize=(12.8, 7.2), squeeze=False, sharex=True, sharey=True,
+                                 layout='constrained')
     for j, aug in enumerate(augs):
         for i, source in enumerate(columns):
             ax = axes[j, i] if individual else axes[0, j]
@@ -420,15 +478,19 @@ def learning_plot(frame, summary, cards, metric, period, args):
                                 markerfacecolor='white' if aug == 'off' else color,
                                 label=f'{card.seed} · {ending}')
                         marked(ax, valid.index[-1], valid.iloc[-1], card.seed, s, a, alpha=.64)
-                mean_line(ax, group, color, a, label='Média' if individual else SOURCES[s][0],
-                          coverage=period == 'estendido')
+                mean_line(ax, group, color, a, label='Média' if individual else SOURCES[s][0])
             grid(ax, metric)
             ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=7))
             if ax.get_legend_handles_labels()[0]:
-                ax.legend(loc='best', fontsize=7 if individual else 9)
+                ax.legend(loc='best', fontsize=8.5 if individual else 10)
             if frame.empty:
                 ax.text(.5, .5, 'Sem intervalo comum', ha='center', transform=ax.transAxes)
-    fig.supxlabel('Época registrada')
+            if extended:
+                ax.tick_params(axis='x', labelbottom=False)
+                coverage_bands(strips[j], summary, aug, [s for s in SOURCES if s in args.sources],
+                               frame.index, len(args.seeds))
+    if not extended:
+        fig.supxlabel('Época registrada')
     fig.supylabel(METRICS[metric])
     return fig
 
@@ -444,12 +506,13 @@ def losses_plot(summaries, aug, losses):
             for source, group in data[data.augmentation == aug].groupby('source', sort=False):
                 mean_line(ax, group, SOURCES[source][1], aug,
                           label=f'{SOURCES[source][0]} · ' + ('treino' if split == 'train' else 'validação'),
-                          coverage=True, linestyle=style)
+                          linestyle=style)
         ax.set_title(loss)
+        ax.yaxis.set_major_formatter(PortugueseScalarFormatter())
         ax.grid(alpha=.2)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         if ax.get_legend_handles_labels()[0]:
-            ax.legend(fontsize=7)
+            ax.legend(fontsize=9)
     fig.supxlabel('Época registrada')
     fig.supylabel('Loss · unidade original')
     return fig
@@ -468,6 +531,7 @@ def efficiency_plot(data, metric, args):
                            edgecolors=SOURCES[source][1], lw=.65, zorder=4)
     grid(ax, 'map50_95')
     ax.set_xlabel(EFFICIENCY[metric])
+    ax.xaxis.set_major_formatter(PortugueseScalarFormatter())
     ax.set_ylabel('mAP50–95 · melhor época')
     origins = [Patch(color=SOURCES[s][1], label=SOURCES[s][0]) for s in SOURCES if s in args.sources]
     aug_keys = [Line2D([], [], color='#475569', marker='o', linestyle='none', markerfacecolor=fill, label=key)
@@ -494,12 +558,12 @@ class Figures:
         self.index = []
 
     def save(self, fig, folder, name, *, title, rep, metric, dataset, n, expected, note='',
-             priority=False, preliminary=False):
+             priority=False, preliminary=False, coverage_label=''):
         mode_dir = self.out / self.mode
-        status = 'Preliminar' if n != expected or preliminary else 'Completa'
+        status = 'Preliminar' if n != expected or preliminary else coverage_label or 'Completa'
         heading = f'{self.mode.title()} · {title}'
-        if status == 'Preliminar':
-            heading += '  |  Preliminar'
+        if status != 'Completa':
+            heading += f'  |  {status}'
         fig.suptitle(heading, fontweight='bold', fontsize=13, color='#0F172A')
         if note:
             fig.supxlabel(note, fontsize=8, color='#475569')
@@ -563,11 +627,18 @@ def group_figures(writer, frame, args):
             panels = not args.pilot and len(panel_metrics) > 1
             eval_data = frame[frame.evaluation == dataset]
             if panels:
-                panel, axes = plt.subplots(2, 3, figsize=(12.8, 7.2), layout='constrained')
+                small = len(panel_metrics) <= 3
+                rows, columns = (1, len(panel_metrics)) if small else (2, 3)
+                panel, axes = plt.subplots(rows, columns, figsize=(12.8, 7.2), layout='constrained')
                 for ax in axes.flat[len(panel_metrics):]:
                     ax.set_axis_off()
-                axes.flat[-1].legend(handles=aug_legend() + seed_legend(args.seeds), loc='center',
-                                     title='Augmentation e sementes', ncols=2, frameon=False)
+                handles = aug_legend() + seed_legend(args.seeds)
+                if small:
+                    panel.legend(handles=handles, loc='outside lower center', ncols=len(handles),
+                                 title='Augmentation e sementes', frameon=False, fontsize=11)
+                else:
+                    axes.flat[-1].legend(handles=handles, loc='center', title='Augmentation e sementes',
+                                         ncols=2, frameon=False, fontsize=11)
             note = BLUE_NOTE if dataset == 'test_blue' else ''
             for metric in metrics:
                 data = eval_data[eval_data.metric == metric]
@@ -582,7 +653,7 @@ def group_figures(writer, frame, args):
                 if panels and metric in panel_metrics:
                     ax = axes.flat[panel_metrics.index(metric)]
                     group_plot(ax, data, groups, metric, rep, args.seeds, compact=True)
-                    ax.set_title(METRICS[metric], fontsize=9, pad=14)
+                    ax.set_title(METRICS[metric], fontsize=10, pad=15)
             if panels:
                 writer.save(panel, folder, f'{dataset}_painel', title=f'{pretty_dataset} — {kind}', rep=rep,
                             metric=';'.join(panel_metrics), dataset=dataset, expected=expected*len(panel_metrics),
@@ -642,13 +713,16 @@ def learning_figures(writer, cards, frame, args):
             exported.append(summary.assign(metric=metric, period=period, mode=writer.mode))
             fig = learning_plot(interval, summary, cards, metric, period, args)
             note = ('Época registrada · intervalo inicial comum · média ± DP amostral' if period == 'comum' else
-                    'Época registrada · média ± DP amostral · cobertura por época na tabela')
+                    'Média ± DP amostral · faixas mostram sementes ativas por origem e época' if period == 'estendido' else
+                    'Época registrada · média ± DP amostral · final registrado na legenda')
             if gaps:
                 note += ' · há lacunas nos registros'
             variable_coverage = period != 'comum' and (summary.n < summary.expected).any()
+            coverage_label = ('Cobertura variável' if period == 'estendido' else 'Épocas efetivamente executadas')
             writer.save(fig, folder, f'{period}_{metric}', title=f'Curvas de {METRICS[metric]}', note=note,
                         rep=rep, metric=metric, dataset='validation', n=available, expected=len(cards),
-                        preliminary=gaps or interval.empty or variable_coverage,
+                        preliminary=gaps or interval.empty,
+                        coverage_label=coverage_label if variable_coverage else '',
                         priority=period == 'comum' and metric == 'map50_95')
     if '02.4.4' in args.representations:
         columns = loss_columns(cards, args.loss_metrics)
@@ -663,12 +737,15 @@ def learning_figures(writer, cards, frame, args):
                     continue
                 fig = losses_plot(summaries, aug, losses)
                 count = sum(any(row.get(col) is not None for row in card.history) for card in cohort for col in columns)
+                gaps = any(history_gaps(card, col) for card in cohort for col in columns)
+                variable = any((data.loc[data.augmentation == aug, 'status'] == 'Cobertura variável').any()
+                               for data in summaries.values())
                 writer.save(fig, folder, f'losses_{aug}', title=f'Losses · augmentation {aug.upper()}',
                             rep='02.4.4', metric=';'.join(columns), dataset='training;validation', n=count,
                             expected=len(cohort)*len(columns),
-                            note='Época registrada · linha contínua: treino · tracejada: validação',
-                            preliminary=any((data.loc[data.augmentation == aug, 'status'] == 'Preliminar').any()
-                                            for data in summaries.values()))
+                            note='Época registrada · linha contínua: treino · tracejada: validação'
+                            + (' · há lacunas nos registros' if gaps else ''),
+                            preliminary=gaps, coverage_label='Épocas efetivamente executadas' if variable else '')
     if '02.4.5' in args.representations:
         gpus = {gpu for card in cards if (gpu := hardware(card))}
         note = ('GPU registrada: ' + ', '.join(sorted(gpus))) if gpus else 'GPU sem registro'
@@ -790,10 +867,12 @@ def readme(out, args):
         'O resumo CPU é referência de procedência. Validação e testes têm conjuntos e protocolos distintos.\n\n'
         f'{BLUE_NOTE}\n\n'
         'Preliminar indica cobertura incompleta no recorte, lacunas temporais ou comparação '
-        'indisponível. Déficits são calculados quando as médias observadas têm os mesmos '
+        'indisponível. Cobertura variável indica durações registradas diferentes, mantendo os dados '
+        'das épocas efetivamente executadas. Déficits são calculados quando as médias observadas têm os mesmos '
         'conjuntos de sementes. O intervalo comum começa na época 1 e termina antes da primeira '
         'época incompleta entre as séries disponíveis. A versão estendida informa a cobertura '
-        'em cada época na tabela e sinaliza as mudanças na figura. Tempos são os acumulados em '
+        'em cada época na tabela e exibe a cobertura em faixas alinhadas às épocas e separadas por origem. '
+        'Tempos são os acumulados em '
         'results.csv. Condições de execução podem limitar comparações de tempo. '
         'A quantidade de épocas executadas é descritiva. As losses mantêm as unidades registradas.\n\n'
         f'Sementes selecionadas: {", ".join(map(str, args.seeds))}. Consulte coverage.csv, '

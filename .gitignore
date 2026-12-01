@@ -14,11 +14,16 @@ venv/
 /runs/
 *.pt
 *.onnx
+*.pth
+
+# Exportações locais geradas na raiz por fluxos anteriores
+/boccia_generic_audit_*.zip
+/boccia_representacoes_generic_*.zip
+/prediction_recovery_*.zip
+/test_results.txt
 
 # Temporários
 *.log
 .DS_Store
 
-# Python virtual environment
-.venv/
 # === fim do bloco Boccia Vision ===

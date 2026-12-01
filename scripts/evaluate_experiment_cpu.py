@@ -96,10 +96,11 @@ def check_run(run, job, manifest_hash):
     return meta, complete
 
 
-def verify_test(base, test, rows, mode):
+def verify_test(base, test, rows, mode, *, yaml_name=None):
     """Validate materialized test files and fingerprint images AND labels."""
     idir, ldir = base / 'images' / test, base / 'labels' / test
-    require((base / (test + '.yaml')).is_file(), f'Missing test YAML: {base / (test + ".yaml")}')
+    yaml_path = base / (yaml_name or test + '.yaml')
+    require(yaml_path.is_file(), f'Missing evaluation YAML: {yaml_path}')
     require(idir.is_dir() and ldir.is_dir(), f'Missing test directories: {base} / {test}')
     expected = {r['output_name'] for r in rows}
     actual = {p.name for p in idir.iterdir() if p.is_file() and p.suffix.lower() in

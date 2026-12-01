@@ -1,7 +1,10 @@
 import json
 from pathlib import Path
+from contextlib import redirect_stdout
+import io
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -10,9 +13,48 @@ import torch
 from scripts import audit_confidence_independent_v01 as audit
 from scripts import evaluate_experiment_cpu as evaluator
 from scripts import generate_extended_analysis_v01 as extended
+from scripts import recover_predictions_v01 as recovery
 
 
 class ExtendedAnalysisTests(unittest.TestCase):
+    def test_recovery_dry_run_and_hash_verified_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target=Path(tmp)
+            boxes=target/'predictions.csv'
+            boxes.write_text('image,pred_index\nphoto,0\n')
+            expected={'run':'generic_real_aug_off_seed42','test':'test_real','matching_algorithm':audit.MATCHING_ALGORITHM}
+            reference={'per_image.csv':'fixture'}
+            record=dict(provenance=expected,reference_sha256=reference)
+            (target/'completed.json').write_text(json.dumps(dict(provenance=expected,prediction_reference_sha256=reference,
+                                                                 predictions_sha256=evaluator.sha(boxes))))
+            self.assertEqual(recovery.checked_target(target,record),evaluator.sha(boxes))
+            boxes.write_text('changed')
+            with self.assertRaisesRegex(RuntimeError,'Hash das previsões'):
+                recovery.checked_target(target,record)
+        plan=dict(output='unused',jobs=[])
+        with patch.object(recovery,'build_plan',return_value=plan), patch.object(recovery,'execute') as execute:
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(recovery.main(['--dry-run']),0)
+            execute.assert_not_called()
+
+    def test_localization_focus_and_configuration_support(self):
+        np.testing.assert_allclose(extended.near_zero_percent([0,2,9,11],[0,1,5]),[25,25])
+        merged=pd.DataFrame(dict(evaluation=['test_real']*2,source=['real','synthetic'],augmentation=['on','on'],
+                                 row=[0,0],col=[0,0],gt=[2,5],tp=[1,4],fn=[1,1]))
+        result=extended.spatial_configurations(merged,3)
+        self.assertTrue(pd.isna(result.recall_pct.iloc[0]))
+        self.assertEqual(result.recall_pct.iloc[1],80)
+        self.assertEqual(extended.spatial_error_limit({'a':pd.DataFrame({'mean_px':[1,3]}),
+                                                      'b':pd.DataFrame({'mean_px':[5,np.nan]})}),5)
+
+    def test_cost_chart_uses_neutral_labels(self):
+        args=extended.arguments(['--seeds','42','--sources','real'])
+        data=pd.DataFrame(dict(source=['real'],delta=[4],unit=['min'],outcome=['ganho']))
+        fig,ax=extended.plt.subplots()
+        extended.augmentation_axis(ax,'direcao',data,'training_time',args)
+        self.assertEqual(ax.get_legend_handles_labels()[1],['Aumento','Empate','Redução'])
+        extended.plt.close(fig)
+
     def test_paired_delta_and_incomplete_or_conflicting_pair(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

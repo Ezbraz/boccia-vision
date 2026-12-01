@@ -13,12 +13,16 @@ import math
 from pathlib import Path
 import shutil
 import sys
+from textwrap import fill
+import unicodedata
 
 import cv2
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
 from matplotlib.patches import Rectangle
+from matplotlib.ticker import FuncFormatter, ScalarFormatter
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -505,7 +509,11 @@ class Output:
         datasets = self.args.datasets if datasets is None else datasets
         scope = self.coverage[self.coverage.dataset.isin(datasets)] if len(self.coverage) else self.coverage
         status = 'Parcial' if self.partial else 'Completa'
-        fig.suptitle(title + (' · Parcial' if self.partial else ''), fontsize=15, fontweight='bold')
+        fig.suptitle(title + (' · Parcial' if self.partial else ''), fontsize=16, fontweight='bold')
+        for ax in fig.axes:
+            for axis in (ax.xaxis, ax.yaxis):
+                if type(axis.get_major_formatter()) is ScalarFormatter:
+                    axis.set_major_formatter(PortugueseScalarFormatter())
         for fmt in self.args.formats:
             target = self.root / REPS[rep] / f'{name}.{fmt}'
             fig.savefig(target, dpi=self.args.dpi)
@@ -527,6 +535,30 @@ def panel(n, cols=4):
     return fig, list(axes.flat[:n])
 
 
+def pt_number(value, decimals=2):
+    return f'{value:.{decimals}f}'.replace('.', ',')
+
+
+class PortugueseScalarFormatter(ScalarFormatter):
+    def __call__(self, value, pos=None):
+        return super().__call__(value, pos).replace('.', ',')
+
+    def get_offset(self):
+        return super().get_offset().replace('.', ',')
+
+
+BUDGET_NOTE = ('Treino: mesmo orçamento de imagens por cenário, com totais diferentes de instâncias anotadas.\n'
+               'O Hybrid reutiliza imagens dos conjuntos de treino Real e Synthetic.')
+
+
+def budget_note(summary):
+    training = summary[summary.dataset.str.startswith('train_')]
+    if len(training) == 3 and training.images.nunique() == 1 and training.instances.nunique() > 1:
+        return BUDGET_NOTE
+    return ('Orçamentos de imagens e instâncias calculados separadamente por conjunto.\n'
+            'O Hybrid reutiliza imagens dos conjuntos de treino Real e Synthetic.')
+
+
 def methodology(out, summary):
     fig, axes = plt.subplots(1, 3, figsize=(12.8, 7.2), layout='constrained',
                              gridspec_kw={'width_ratios': [1, .9, 1.24]})
@@ -545,15 +577,13 @@ def methodology(out, summary):
             ax.text(.06, y-.054, f'{row.images} imagens · {row.instances} instâncias', fontsize=10)
             ax.text(.06, y-.100, f'{row.real} Real · {row.synthetic} Synthetic', fontsize=9, color='#475569')
         ax.set(xlim=(0, 1), ylim=(0, 1))
-    fig.supxlabel('Orçamento de imagens controlado; as quantidades de instâncias variam.\n' + BLUE_NOTE
-                  if 'test_blue' in out.args.datasets else 'Orçamento de imagens controlado; as quantidades de instâncias variam.',
-                  fontsize=9)
+    fig.supxlabel(budget_note(summary) + ('\n' + BLUE_NOTE if 'test_blue' in out.args.datasets else ''), fontsize=10)
     out.figure(fig, '03.1', 'estrutura_experimental', 'Estrutura dos datasets v01', tables=['dataset_summary'], priority=True)
 
 
 def composition(out, summary, sources, class_data):
     methodology(out, summary)
-    if out.args.pilot:
+    if out.args.pilot and not out.args.revision_pilot:
         return
     colors = [DATASETS[k][1] for k in summary.dataset]
     names = [DATASETS[k][0] for k in summary.dataset]
@@ -561,9 +591,11 @@ def composition(out, summary, sources, class_data):
     for ax, field, name in zip(axes, ('images', 'instances', 'instances_per_image'),
                               ('Imagens', 'Instâncias', 'Instâncias por imagem')):
         bars = ax.barh(names[::-1], summary[field][::-1], color=colors[::-1])
-        ax.bar_label(bars, fmt='%.2f' if field == 'instances_per_image' else '%.0f', fontsize=8, padding=3)
+        ax.bar_label(bars, fmt=lambda value: pt_number(value, 2 if field == 'instances_per_image' else 0),
+                     fontsize=9, padding=3)
         ax.set_title(name)
         ax.margins(x=.16)
+    fig.supxlabel(budget_note(summary), fontsize=10)
     out.figure(fig, '03.1', 'quantidades', 'Imagens e instâncias por conjunto', tables=['dataset_summary'], priority=True)
     fig, axes = panel(2, 2)
     for ax, group_key, title in zip(axes, ('domain', 'source_group'), ('Domínio', 'Fonte registrada')):
@@ -572,12 +604,22 @@ def composition(out, summary, sources, class_data):
         left = np.zeros(len(data))
         for i, (group, values) in enumerate(data.items()):
             color = DOMAINS[group][1] if group_key == 'domain' else plt.colormaps['tab20'](i % 20)
-            ax.barh(names, values, left=left, label=group, color=color)
+            text = DOMAINS[group][0] if group_key == 'domain' else fill(group.replace('_', ' '), 22)
+            ax.barh(names, values, left=left, label=text, color=color)
             left += values.to_numpy()
         ax.invert_yaxis()
         ax.set_title(title)
-        ax.legend(fontsize=6.5, ncols=3, loc='upper center', bbox_to_anchor=(.5, -.09))
+        if group_key == 'domain':
+            ax.legend(fontsize=10, ncols=2, loc='upper center', bbox_to_anchor=(.5, -.07), frameon=False)
+        else:
+            handles, legend_labels = ax.get_legend_handles_labels()
+            if handles:
+                # A legenda das fontes usa a largura da prancha, sem comprimir o painel.
+                fig.legend(handles, legend_labels, fontsize=9, ncols=min(6, len(handles)),
+                           loc='outside lower center', frameon=False, title='Fontes de imagem')
     out.figure(fig, '03.1', 'composicao_fontes', 'Composição por origem', tables=['source_groups_summary'], priority=True)
+    if out.args.pilot:
+        return
     fig, axes = panel(len(summary), 4)
     for ax, dataset in zip(axes, summary.dataset):
         subset = sources[sources.dataset == dataset].groupby('group').images.sum().sort_values()
@@ -643,6 +685,11 @@ def density(out, images):
         out.csv(name, rows)
     training = [d for d in out.args.datasets if d.startswith('train_')]
     evaluation = [d for d in out.args.datasets if d not in training]
+    averages = images.groupby('dataset').instances.mean()
+    density_note = ''
+    if 'test_synthetic' in averages and len(other := averages.reindex(evaluation).drop('test_synthetic').dropna()):
+        density_note = (f'Test Synthetic: {pt_number(averages["test_synthetic"])} instâncias por imagem. '
+                        f'Demais conjuntos deste painel: {pt_number(other.min())} a {pt_number(other.max())}.')
     scopes = [('avaliacao', evaluation or training)] if out.args.pilot else [('treino', training), ('avaliacao', evaluation)]
     for kind, datasets in scopes:
         if not datasets:
@@ -658,8 +705,9 @@ def density(out, images):
             ax.set_xlabel('Instâncias por imagem · faixas discretas')
             ax.set_title(title)
             ax.legend(fontsize=8)
-        if 'test_blue' in datasets:
-            fig.supxlabel(BLUE_NOTE, fontsize=8)
+        notes = [density_note if 'test_synthetic' in datasets else '', BLUE_NOTE if 'test_blue' in datasets else '']
+        if any(notes):
+            fig.supxlabel('\n'.join(note for note in notes if note), fontsize=10)
         out.figure(fig, '03.2', f'frequencias_{kind}', 'Densidade de objetos por imagem',
                    datasets=datasets, tables=['density_frequency'], priority=True)
         if not out.args.pilot:
@@ -669,45 +717,72 @@ def density(out, images):
             axes[0].set_ylabel('Instâncias por imagem')
             axes[1].set_xlabel('Instâncias por imagem')
             axes[1].legend(fontsize=8)
+            if any(notes):
+                fig.supxlabel('\n'.join(note for note in notes if note), fontsize=10)
             out.figure(fig, '03.2', f'boxplot_ecdf_{kind}', 'Distribuição empírica da densidade',
                        datasets=datasets, tables=['image_statistics', 'density_statistics', 'density_ecdf'])
 
 
+def spatial_lognorm(matrices):
+    positive = [matrix[np.isfinite(matrix) & (matrix > 0)] for matrix in matrices.values()]
+    values = np.concatenate(positive)
+    low, high = (float(values.min()), float(values.max())) if len(values) else (1, 10)
+    return LogNorm(vmin=low, vmax=high if high > low else low*10)
+
+
 def heat_panels(out, rep, matrices, name, title, unit, tables, *, priority=False, cmap='viridis',
-                note='', unit_aspect=True):
+                note='', unit_aspect=True, log=False, integer=False):
     fig, axes = panel(len(matrices))
     finite = np.concatenate([m[np.isfinite(m)] for m in matrices.values()])
     limit = max(float(finite.max()), .001) if len(finite) else 1
     color = plt.colormaps[cmap].with_extremes(bad='#E2E8F0')
+    scale = {'norm': spatial_lognorm(matrices)} if log else {'vmin': 0, 'vmax': limit}
     for (dataset, matrix), ax in zip(matrices.items(), axes):
         edges = np.linspace(0, 1, len(matrix)+1)
-        mesh = ax.pcolormesh(edges, edges, np.ma.masked_invalid(matrix), cmap=color, vmin=0, vmax=limit,
-                             shading='flat')
+        plot_values = np.ma.masked_invalid(matrix)
+        if log:
+            plot_values = np.ma.masked_less_equal(plot_values, 0)
+        mesh = ax.pcolormesh(edges, edges, plot_values, cmap=color, shading='flat', **scale)
         ax.set(xlim=(0, 1), ylim=(1, 0), title=DATASETS[dataset][0])
         if len(matrix) == 3:
             for i, j in np.ndindex(3, 3):
                 value = matrix[i, j]
-                shade = color(mesh.norm(value))[:3] if np.isfinite(value) else (1, 1, 1)
-                ax.text((j+.5)/3, (i+.5)/3, f'{value:.2f}' if np.isfinite(value) else '—',
-                        ha='center', va='center', fontsize=8,
+                shown = np.isfinite(value) and (not log or value > 0)
+                shade = color(mesh.norm(value))[:3] if shown else (1, 1, 1)
+                ax.text((j+.5)/3, (i+.5)/3, pt_number(value, 0 if integer else 2) if shown else '—',
+                        ha='center', va='center', fontsize=9,
                         color='white' if np.dot(shade, [.2126, .7152, .0722]) < .45 else '#0F172A')
         if unit_aspect:
             ax.set_aspect('equal')
-    bar = fig.colorbar(mesh, ax=axes, shrink=.78, label=unit)
+    fmt = FuncFormatter(lambda value, _: f'{value:.3g}'.replace('.', ',')) if log else None
+    bar = fig.colorbar(mesh, ax=axes, shrink=.78, label=unit, format=fmt)
     bar.solids.set_rasterized(False)
-    fig.supxlabel('X normalizado →    ·    Y cresce para baixo' + (f'\n{note}' if note else ''), fontsize=9)
+    labels = ['Coordenadas normalizadas da imagem · X à direita e Y para baixo · sem conversão para a quadra física.']
+    if log:
+        labels.append('Escala logarítmica compartilhada entre conjuntos · cinza indica célula vazia ou sem dados.')
+    if note:
+        labels.append(note)
+    fig.supxlabel('\n'.join(labels), fontsize=9)
     out.figure(fig, rep, name, title, datasets=list(matrices), tables=tables, priority=priority)
 
 
 def spatial(out, images, boxes):
     n = out.args.grid_size
     matrices = {key: {} for key in ('absolute', 'relative', 'weighted')}
-    rows, indicators, margins, grid3, subsamples = [], [], [], [], []
+    rows, indicators, margins, grid3, subsamples, positive_rows = [], [], [], [], [], []
+    positive_maps, positive_grids = {}, {}
     subsets = {d: boxes[boxes.dataset == d] for d in out.args.datasets}
     sample_n = min((len(data) for data in subsets.values() if len(data)), default=0)
     seed_list = [out.args.seed + k for k in range(10)]
     for dataset, data in subsets.items():
         values = spatial_grid(data, n)
+        positive = data.image.nunique()
+        for size, grids, weights in [(n, positive_maps, values[2]), (3, positive_grids, spatial_grid(data, 3)[2])]:
+            percent = positive_image_percent(weights, positive)
+            grids[dataset] = percent
+            positive_rows.extend(dict(dataset=dataset, grid='centers' if grids is positive_maps else 'regions',
+                                      grid_size=size, row=i, col=j, positive_images=positive, pct=percent[i,j])
+                                 for i,j in np.ndindex(size,size))
         entropy, occupied = spatial_indicators(values[0])
         indicators.append(dict(dataset=dataset, grid_size=n, n=len(data), entropy=entropy, occupied_pct=occupied,
                                center_x=data.x.mean(), center_y=data.y.mean(), sd_x=data.x.std(), sd_y=data.y.std(),
@@ -729,8 +804,13 @@ def spatial(out, images, boxes):
                 ent, occ = spatial_indicators(spatial_grid(sampled, n)[0])
                 subsamples.append(dict(dataset=dataset, n=sample_n, seed=seed, entropy=ent, occupied_pct=occ))
     for name, content in [('spatial_statistics', indicators), ('spatial_cells', rows), ('spatial_grid_3x3', grid3),
-                          ('spatial_marginals', margins), ('spatial_equal_subsamples', subsamples)]:
+                          ('spatial_marginals', margins), ('spatial_equal_subsamples', subsamples),
+                          ('spatial_weighted_positive_pct', positive_rows),
+                          ('spatial_equal_subsamples_summary', summarize_subsamples(subsamples))]:
         out.csv(name, content)
+    if not out.args.pilot:
+        shutil.copyfile(out.root/'tables/spatial_equal_subsamples_summary.csv',
+                        out.root/'presentation/spatial_equal_subsamples_summary.csv')
     captions = {'absolute': ('Frequência absoluta', 'Instâncias'),
                 'relative': ('Frequência relativa', '% das instâncias'),
                 'weighted': ('Frequência ponderada por imagem', 'Soma de pesos 1/n')}
@@ -738,7 +818,25 @@ def spatial(out, images, boxes):
         title, unit = captions[key]
         heat_panels(out, '03.3', matrices[key], f'centros_{key}', title + ' dos centros das caixas', unit,
                     ['spatial_cells'], priority=key == 'relative')
+    if not out.args.pilot or out.args.revision_pilot:
+        keys = ('relative',) if out.args.pilot else matrices
+        for key in keys:
+            title, unit = captions[key]
+            heat_panels(out, '03.3', matrices[key], f'centros_{key}_log', f'{title} dos centros · escala log',
+                        unit, ['spatial_cells'], priority=key == 'relative', log=True)
+        for suffix in ('', '_log'):
+            heat_panels(out, '03.3', positive_maps, f'centros_ponderados_positivas{suffix}',
+                        'Centros ponderados por imagem positiva' + (' · escala log' if suffix else ''),
+                        '% do peso total das imagens positivas', ['spatial_weighted_positive_pct'],
+                        log=bool(suffix), priority=not suffix)
+        heat_panels(out, '03.3', positive_grids, 'grade_3x3_ponderada_positivas',
+                    'Grade 3 × 3 · Centros ponderados por imagem positiva', '% do peso total das imagens positivas',
+                    ['spatial_weighted_positive_pct'])
     if out.args.pilot:
+        if out.args.revision_pilot:
+            regions = {d: spatial_grid(data, 3)[0] for d, data in subsets.items()}
+            heat_panels(out, '03.3', regions, 'grade_3x3_absolute', 'Grade 3 × 3 · Frequência absoluta',
+                        'Instâncias', ['spatial_grid_3x3'], integer=True)
         return
     fig, axes = panel(2, 2)
     marginal_frame = pd.DataFrame(margins)
@@ -755,7 +853,8 @@ def spatial(out, images, boxes):
     for i, key in enumerate(('absolute', 'relative', 'weighted')):
         regions = {d: spatial_grid(data, 3)[i] for d, data in subsets.items()}
         title, unit = captions[key]
-        heat_panels(out, '03.3', regions, f'grade_3x3_{key}', f'Grade 3 × 3 · {title}', unit, ['spatial_grid_3x3'])
+        heat_panels(out, '03.3', regions, f'grade_3x3_{key}', f'Grade 3 × 3 · {title}', unit, ['spatial_grid_3x3'],
+                    integer=key == 'absolute')
     for cls, (label, _) in CLASS_NAMES.items():
         selection = {d: spatial_grid(data[data.ball_class == cls], n)[1] for d, data in subsets.items()}
         if any(np.isfinite(matrix).any() for matrix in selection.values()):
@@ -764,6 +863,20 @@ def spatial(out, images, boxes):
             out.csv(f'spatial_class_{cls}', tab)
             heat_panels(out, '03.3', selection, f'centros_{cls}', f'Centros da classe {label}',
                         '% das instâncias da classe', [f'spatial_class_{cls}'])
+
+
+def positive_image_percent(weights, positive):
+    return weights*(100/positive) if positive else np.full(weights.shape, np.nan)
+
+
+def summarize_subsamples(rows):
+    fields = ['dataset', 'n', 'repetitions', 'entropy_mean', 'entropy_sd', 'occupied_pct_mean', 'occupied_pct_sd']
+    if not rows:
+        return pd.DataFrame(columns=fields)
+    return pd.DataFrame(rows).groupby(['dataset', 'n'], sort=False).agg(
+        repetitions=('seed', 'count'), entropy_mean=('entropy','mean'), entropy_sd=('entropy','std'),
+        occupied_pct_mean=('occupied_pct','mean'), occupied_pct_sd=('occupied_pct','std'),
+    ).reset_index()
 
 
 def bbox_analysis(out, dimensions):
@@ -782,6 +895,8 @@ def bbox_analysis(out, dimensions):
     for name, content in [('bbox_statistics', summary), ('bbox_size_bands', bins), ('bbox_thresholds', thresholds)]:
         out.csv(name, content)
     rs = list(map(str, out.args.resolutions))
+    if {'640', '960'} <= set(rs) and (not out.args.pilot or out.args.revision_pilot):
+        bbox_threshold_bars(out, thresholds)
     best = '960' if '960' in rs else rs[0]
     selection = dimensions[dimensions.resolution == best]
     fig, axes = panel(2, 2)
@@ -866,6 +981,40 @@ def bbox_analysis(out, dimensions):
 
 def resolution_label(size):
     return 'resolução original' if size == 'original' else f'{size} px simulados'
+
+
+def bbox_threshold_bars(out, thresholds):
+    data = pd.DataFrame(thresholds, columns=['dataset','resolution','measure','below','count','pct'])
+    data = data[data.measure.eq('equivalent_px') & data.resolution.isin(('640','960')) & data.below.isin((8,16))]
+    out.csv('bbox_thresholds_8_16', data)
+    fig, axes = panel(2, 2)
+    positions = np.arange(len(out.args.datasets))
+    colors = [DATASETS[d][1] for d in out.args.datasets]
+    for ax, threshold in zip(axes, (8,16)):
+        values = data[data.below.eq(threshold)].set_index(['dataset','resolution'])
+        if 'test_p1p2' in out.args.datasets:
+            i = out.args.datasets.index('test_p1p2')
+            ax.axhspan(i-.46, i+.46, color='#E0F2FE', zorder=0)
+        for offset, resolution, hatch in [(-.17,'640','//'),(.17,'960',None)]:
+            estimates = [values.pct.get((d,resolution), np.nan) for d in out.args.datasets]
+            bars = ax.barh(positions+offset, estimates, height=.29, color='white' if hatch else colors,
+                           edgecolor=colors, hatch=hatch, label=f'{resolution} px', zorder=2)
+            if 'test_p1p2' in out.args.datasets and np.isfinite(value:=estimates[i]):
+                x = max(value-1.5, 1.5) if value>=85 else value+1.5
+                ax.text(x, bars[i].get_y()+bars[i].get_height()/2, f'{pt_number(value)}%',
+                        ha='right' if value>=85 else 'left', va='center', fontweight='bold', fontsize=9)
+        ax.set_yticks(positions,[DATASETS[d][0] for d in out.args.datasets])
+        if 'test_p1p2' in out.args.datasets:
+            ax.get_yticklabels()[i].set_fontweight('bold')
+        ax.set(xlim=(0,100), title=f'Menos de {threshold} px', xlabel='Proporção de instâncias (%)')
+        ax.invert_yaxis()
+        ax.grid(axis='x', alpha=.2)
+    axes[1].legend(loc='lower right', fontsize=10)
+    fig.supxlabel('Dimensão equivalente = raiz quadrada da área da caixa.\n'
+                  'Simulação geométrica em 640 e 960 px. O desempenho dos detectores está fora do escopo.',
+                  fontsize=10)
+    out.figure(fig,'03.4','comparacao_8_16_640_960','Objetos pequenos · proporção por resolução simulada',
+               tables=['bbox_thresholds_8_16'], priority=True)
 
 
 def visual_figures(out, visual, samples):
@@ -969,6 +1118,8 @@ def mosaics(out, inventory, visual, dimensions):
     for_mosaic = first.copy()
     for_mosaic['equivalent_px'] = np.sqrt(for_mosaic.w*for_mosaic.width*for_mosaic.h*for_mosaic.height)
     selection = mosaic_selection(visual, for_mosaic, out.args.seed)
+    if out.args.revision_pilot:
+        selection = {key: selection[key] for key in ('amostra_aleatoria', 'extremos_visuais', 'ambientes_sinteticos')}
     qualitative = {}
     if out.args.qualitative_notes:
         table = pd.read_csv(out.args.qualitative_notes, dtype=str, keep_default_na=False)
@@ -991,7 +1142,7 @@ def mosaics(out, inventory, visual, dimensions):
         for start in range(0, len(names), 12):
             page = names[start:start+12]
             for overlay in (False, True):
-                fig, axes = panel(len(page), 4)
+                fig, axes = mosaic_panel(len(page))
                 for ax, name in zip(axes, page):
                     photo = inventory.photos[name]
                     with Image.open(photo.path) as image:
@@ -1006,20 +1157,89 @@ def mosaics(out, inventory, visual, dimensions):
                     ax.set(xticks=[], yticks=[], xlim=(0, 1), ylim=(1, 0))
                     for spine in ax.spines.values():
                         spine.set_visible(False)
-                    file_name = photo.row['file_name']
-                    caption = f'{file_name}\n{photo.row["source_group"]} · {photo.row["group"]}'
+                    file_name = abbreviated_filename(photo.row['file_name'])
+                    groups = ' · '.join(dict.fromkeys([photo.row['source_group'], photo.row['group']]))
+                    caption = f'{file_name}\n{fill(groups, 34)}'
                     if key == 'observacoes_qualitativas':
                         annotation = ' · '.join(f'{k}: {v}' for k, v in qualitative[name].items() if v)
                         caption += '\n' + (annotation[:86]+'…' if len(annotation) > 86 else annotation)
-                    ax.set_title(caption, fontsize=7)
-                fig.supxlabel(method, fontsize=9)
+                    ax.set_title(caption, fontsize=9)
+                fig.supxlabel(method, fontsize=10)
                 version = 'caixas' if overlay else 'original'
                 out.figure(fig, '03.5', f'{key}_{start//12+1:02}_{version}', key.replace('_', ' ').capitalize(),
                            tables=['mosaic_selection', 'bbox_instances'] if overlay else ['mosaic_selection'],
                            raster=True, priority=key in ('amostra_aleatoria', 'ambientes_sinteticos')
                            and start == 0 and not overlay)
+    rows.extend(small_object_crops(out, inventory, dimensions))
     out.csv('mosaic_selection', pd.DataFrame(rows, columns=['board', 'position', 'image', 'file_name', 'group',
                                                            'source_group', 'method', 'seed']))
+
+
+def abbreviated_filename(name, maximum=28):
+    # A legenda usa a fonte disponível nas exportações. O CSV preserva o nome original.
+    name = ''.join(chr(ord(char)-0x1F1E6+ord('A')) if 0x1F1E6 <= ord(char) <= 0x1F1FF
+                   else char for char in unicodedata.normalize('NFKC',name) if ord(char)<=0xFFFF
+                   or 0x1F1E6 <= ord(char) <= 0x1F1FF)
+    if len(name) <= maximum:
+        return name
+    keep = maximum//2
+    return f'{name[:keep]}…{name[-(maximum-keep-1):]}'
+
+
+def mosaic_panel(n):
+    row_count = math.ceil(n/4)
+    cells = [(n//row_count)+(i < n%row_count) for i in range(row_count)]
+    fig = plt.figure(figsize=(12.8,7.2), layout='constrained')
+    spec = fig.add_gridspec(row_count,12)
+    axes = [fig.add_subplot(spec[row, i*(12//count):(i+1)*(12//count)])
+            for row,count in enumerate(cells) for i in range(count)]
+    return fig,axes
+
+
+def crop_bounds(x, y, w, h, width, height):
+    center_x, center_y = x*width,y*height
+    half_w, half_h = max(32, 2.5*w*width), max(32, 2.5*h*height)
+    return (max(0, math.floor(center_x-half_w)), max(0, math.floor(center_y-half_h)),
+            min(width, math.ceil(center_x+half_w)), min(height, math.ceil(center_y+half_h)))
+
+
+def small_object_crops(out, inventory, dimensions):
+    pool = dimensions[dimensions.resolution.eq('960') & dimensions.equivalent_px.lt(8)].sort_values(
+        ['equivalent_px','image','annotation_id'],kind='stable')
+    details, selection = [], []
+    used = set()
+    method = 'Seleção intencional: menor caixa abaixo de 8 px simulados em 960 por conjunto, sem repetir imagem.'
+    for dataset in out.args.datasets:
+        candidates = pool[pool.dataset.eq(dataset) & ~pool.image.isin(used)]
+        if candidates.empty:
+            continue
+        row = candidates.iloc[0]
+        used.add(row.image)
+        photo = inventory.photos[row.image]
+        x0,y0,x1,y1 = crop_bounds(row.x,row.y,row.w,row.h,photo.width,photo.height)
+        identity = dict(image=row.image,file_name=photo.row['file_name'],group=photo.row['group'],
+                        source_group=photo.row['source_group'])
+        details.append(dict(**identity,dataset=dataset,annotation_id=row.annotation_id,equivalent_px_960=row.equivalent_px,
+                            x0=x0,y0=y0,x1=x1,y1=y1))
+        selection.append(dict(**identity,board='objetos_pequenos_recortes',position=len(details),method=method,seed=None))
+    out.csv('small_object_crops', pd.DataFrame(details, columns=['image','file_name','group','source_group','dataset',
+                                                               'annotation_id','equivalent_px_960','x0','y0','x1','y1']))
+    if not details:
+        return selection
+    fig,axes = mosaic_panel(len(details))
+    for ax,d in zip(axes,details):
+        photo = inventory.photos[d['image']]
+        with Image.open(photo.path) as image:
+            crop = image.crop((d['x0'],d['y0'],d['x1'],d['y1'])).convert('RGB')
+            ax.imshow(np.asarray(crop), interpolation='nearest')
+        ax.set_axis_off()
+        ax.set_title(f'{DATASETS[d["dataset"]][0]} · {pt_number(d["equivalent_px_960"])} px em 960\n'
+                     f'{abbreviated_filename(d["file_name"])} · anotação {d["annotation_id"]}', fontsize=9)
+    fig.supxlabel(method+'\nRecortes do quadro original, ampliados para apresentação.', fontsize=10)
+    out.figure(fig,'03.5','objetos_pequenos_recortes','Objetos pequenos · recortes ampliados',
+               datasets=[d['dataset'] for d in details],tables=['small_object_crops','mosaic_selection','bbox_instances'],
+               priority=True,raster=True)
+    return selection
 
 
 def embedding_requirements(args):
@@ -1206,6 +1426,7 @@ def cli_parser():
     p.add_argument('--allow-partial', action='store_true')
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--pilot', action='store_true', help='Gera uma figura por representação.')
+    p.add_argument('--revision-pilot', action='store_true', help='Gera amostras dos refinamentos da Rev. 02 no escopo Generic.')
     return p
 
 
@@ -1226,6 +1447,9 @@ def parse_args(argv):
         p.error('--resolutions contém dimensões equivalentes')
     args.datasets = tuple(d for d in DATASETS if d in args.datasets)
     args.representations = tuple(rep for rep in REPS if rep in args.representations)
+    if args.revision_pilot:
+        args.pilot = True
+        args.annotation_mode = 'generic'
     if args.embeddings and ('03.5' not in args.representations or args.pilot):
         p.error('--embeddings requer 03.5 sem --pilot')
     if args.qualitative_notes and (args.pilot or args.skip_mosaics or '03.5' not in args.representations):
@@ -1267,10 +1491,10 @@ def report(out, inventory, summary, geometry, embedding_details):
     synthetic = summary.loc[summary.dataset == 'test_synthetic', 'instances_per_image']
     synthetic_note = ''
     if len(synthetic) and pd.notna(synthetic.iloc[0]):
-        synthetic_note = f'A densidade média observada em Test Synthetic foi {synthetic.iloc[0]:.2f} instâncias por imagem. '
+        synthetic_note = f'A densidade média observada em Test Synthetic foi {pt_number(synthetic.iloc[0])} instâncias por imagem. '
         comparators = tests[(tests.dataset != 'test_synthetic') & tests.instances_per_image.notna()]
         if len(comparators):
-            other = ', '.join(f'{DATASETS[r.dataset][0]} {r.instances_per_image:.2f}' for r in comparators.itertuples())
+            other = ', '.join(f'{DATASETS[r.dataset][0]} {pt_number(r.instances_per_image)}' for r in comparators.itertuples())
             synthetic_note += f'Nos outros testes selecionados, as médias foram {other}. '
         synthetic_note += 'Esse contraste é descritivo. A atribuição de efeitos sobre o detector exige análise própria.\n\n'
     write_json(out.root / 'data_provenance.json', dict(
@@ -1301,9 +1525,12 @@ def report(out, inventory, summary, geometry, embedding_details):
         'Arquivos COCO não são necessários quando as anotações YOLO verificadas e o manifesto estão disponíveis. '
         'O índice da anotação é a linha do YOLO, e não o ID do COCO.\n\n'
         'Espaço: H = −Σ p log(p)/log(células); ocupação = 100 × células não vazias/células. '
-        'O peso 1/n normaliza a soma por imagem positiva. Imagens negativas ficam na tabela. As grades compartilham '
+        'O peso 1/n normaliza a soma por imagem positiva. Mapas percentuais dividem a soma dos pesos em cada célula '
+        'pelo número de imagens positivas e multiplicam por 100. Nos mapas logarítmicos, cinza indica célula vazia '
+        'ou sem dados. Imagens negativas ficam na tabela. As grades compartilham '
         'limites dentro de cada prancha. As subamostras têm o menor n positivo encontrado entre os conjuntos e '
-        'usam sorteios sem reposição. Entropia, ocupação e coordenadas descrevem a imagem, não a quadra física.\n\n'
+        'usam sorteios sem reposição. O resumo das dez repetições indica média e DP amostral. Entropia, ocupação '
+        'e coordenadas descrevem a imagem em seu referencial de pixels.\n\n'
         f'{geometry["resize_description"]} {geometry["interpretation"]} '
         'Dimensão equivalente é sqrt(largura × altura). As categorias de pixels são específicas do estudo. '
         'O aspecto e a área relativa são medidos sobre a imagem original.\n\n'
@@ -1316,7 +1543,9 @@ def report(out, inventory, summary, geometry, embedding_details):
         'Paleta: K-means compartilhado em CIELAB, 8 centros, até 40 imagens por domínio de treino '
         'e 512 pixels por imagem. As imagens Hybrid não entram novamente no ajuste. O percentual corresponde ao '
         'mesmo número amostrado de pixels em cada imagem. Pranchas intencionais indicam o critério; o sorteio é '
-        'estratificado por domínio. Notas qualitativas dependem de observações documentadas fornecidas via CLI.\n\n'
+        'estratificado por domínio. Nomes abreviados nas pranchas mantêm o nome integral no CSV. Os recortes '
+        'ampliados preservam o contexto das pranchas originais e registram a anotação e os limites em pixels. '
+        'Notas qualitativas dependem de observações documentadas fornecidas via CLI.\n\n'
         'Embeddings, quando habilitados, são da ResNet-18 congelada. A PCA e o UMAP ajustam apenas o treino '
         'único e projetam avaliações. Distâncias no UMAP são exploratórias. MMD opcional usa embeddings originais, '
         'kernel RBF e amostras balanceadas Real/Synthetic. As repetições são descritivas e não tratam as '
@@ -1394,7 +1623,7 @@ def main(argv=None):
             bbox_analysis(out, dimensions)
         if '03.5' in args.representations:
             visual_figures(out, visual, samples)
-            if not args.skip_mosaics and not args.pilot:
+            if not args.skip_mosaics and (not args.pilot or args.revision_pilot):
                 mosaics(out, inventory, visual, dimensions)
             if args.embeddings:
                 optional = embeddings(out, inventory, images)

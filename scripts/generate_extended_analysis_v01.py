@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.patches import Rectangle
+from matplotlib.ticker import ScalarFormatter
 from PIL import Image
 import yaml
 
@@ -20,11 +21,13 @@ if __package__:
     from . import generate_analysis_v01 as base
     from . import generate_dataset_analysis_v01 as datasets
     from . import evaluate_experiment_cpu as evaluator
+    from . import audit_validation_cpu_comparison_v01 as gap_audit
     from .train_experiment_v01 import OFF as AUGMENTATION_FIELDS
 else:
     import generate_analysis_v01 as base
     import generate_dataset_analysis_v01 as datasets
     import evaluate_experiment_cpu as evaluator
+    import audit_validation_cpu_comparison_v01 as gap_audit
     from train_experiment_v01 import OFF as AUGMENTATION_FIELDS
 
 plt = base.plt
@@ -44,6 +47,15 @@ ERRORS = (*inputs.DATA_ERRORS, RuntimeError)
 
 def check(condition, message):
     inputs.check(condition, message)
+
+
+class ReviewFigures(base.Figures):
+    def save(self, fig, *args, **kwargs):
+        for ax in fig.axes:
+            for axis in (ax.xaxis, ax.yaxis):
+                if type(axis.get_major_formatter()) is ScalarFormatter:
+                    axis.set_major_formatter(base.PortugueseScalarFormatter())
+        super().save(fig, *args, **kwargs)
 
 
 def label(mode, source, aug, seed, evaluation, run):
@@ -136,8 +148,10 @@ def summarize_pairs(pairs):
     return pd.DataFrame(output)
 
 
-def gap(card, test, metric):
-    v, t = card.validation, card.tests.get(test, {})
+def gap(card, test, metric, *, validation=None):
+    v, t = card.validation if validation is None else validation, card.tests.get(test, {})
+    if validation == {}:
+        return None, 'Validação CPU complementar indisponível'
     reason = protocol_difference(v, t, (*PROTOCOL, 'device', 'weights_sha256', 'validation_fingerprint'))
     if not reason:
         field = base.BASELINE[metric] if metric in base.BASELINE else base.OPERATING[metric]
@@ -149,6 +163,106 @@ def gap(card, test, metric):
             else:
                 return 100*(float(t[field])-float(v[field])), ''
     return None, reason
+
+
+def load_gap_validation(args,cards):
+    path=getattr(args,'gap_validation_csv',None)
+    if '05' not in args.representations or path is None:
+        return None,{}
+    root=path.parent
+    cfg_path=root/'audit_config.json'
+    cfg=inputs.read_json(cfg_path)
+    test_cfg=args.independent_audit_dir/'audit_config.json'
+    check(cfg['purpose']==gap_audit.PURPOSE and cfg['protocol_sha256']==gap_audit.PROTOCOL_SHA
+          and cfg['protocol']==gap_audit.PROTOCOL,'Protocolo complementar incompatível.')
+    check(cfg['manifest_sha256']==inputs.sha(args.manifest) and
+          cfg['independent_config_sha256']==inputs.sha(test_cfg),'Configuração de referência dos gaps diverge.')
+    source_hashes={str(p):inputs.sha(p) for p in (path,cfg_path)}
+    csv_rows=inputs.indexed_csv(path,('run',))
+    for row in csv_rows.values():
+        check(set(row)==set(gap_audit.RESULT_FIELDS),'Schema do CSV complementar incompatível.')
+    results={}
+    for card in cards:
+        if card.mode!='generic' or (card.name,) not in csv_rows:
+            continue
+        check(bool(card.validation),'Limiar original ausente.')
+        row=csv_rows[(card.name,)]
+        card.identity(row)
+        card.evaluation_identity(row)
+        model=root/card.name
+        marker_path,result_path=model/'completed.json',model/'result.json'
+        marker=inputs.read_json(marker_path)
+        result=inputs.read_json(result_path)
+        check(inputs.sha(result_path)==row['result_sha256']==marker['files_sha256']['result.json'],
+              f'Hash do resultado complementar diverge: {card.name}')
+        for key in gap_audit.RESULT_FIELDS:
+            if key!='result_sha256':
+                check(row[key]==('' if result[key] is None else str(result[key])),
+                      f'CSV complementar diverge do resultado publicado: {card.name}/{key}')
+        expected=dict(run=card.name,source=card.source,augmentation=card.augmentation,seed=card.seed,
+            split='val',images=125,gt_instances=1006,optimal_conf=float(card.validation['optimal_conf']),
+            torch=cfg['dependencies']['torch'],weights_sha256=card.weights_hash,manifest_sha256=card.manifest_hash,
+            validation_fingerprint=card.validation['validation_fingerprint'],purpose=gap_audit.PURPOSE,
+            origin='executado_cpu',protocol_sha256=gap_audit.PROTOCOL_SHA,nms_iou=gap_audit.PROTOCOL['iou'],
+            **{k:gap_audit.PROTOCOL[k] for k in ('device','imgsz','match_iou','max_det','ultralytics','matching_algorithm')})
+        gap_audit.verify_result(result,expected)
+        inputs.fingerprint(result['validation_files_sha256'])
+        check(marker['test_audit_config_sha256']==cfg['independent_config_sha256']
+              and marker['dependencies']==cfg['dependencies'],'Dependências ou configuração do teste divergentes.')
+        for test, test_row in card.tests.items():
+            test_marker=args.independent_audit_dir/card.name/test/'completed.json'
+            test_summary=test_marker.parent/'summary_confidence.csv'
+            check(test_marker.is_file() and marker['test_reference_sha256'].get(test)==inputs.sha(test_marker),
+                  f'Marcador de referência do teste diverge: {card.name}/{test}')
+            check(test_summary.is_file() and marker['test_summary_sha256'].get(test)==inputs.sha(test_summary),
+                  f'Resumo de referência do teste diverge: {card.name}/{test}')
+            p=inputs.read_json(test_marker)['provenance']
+            check(p['threads']==gap_audit.PROTOCOL['threads'] and p['torch']==result['torch']
+                  and p['protocol']=='independent_generic_v1' and
+                  p['matching_algorithm']==test_row['matching_algorithm']==result['matching_algorithm'],
+                  f'Runtime ou pareamento incompatível: {card.name}/{test}')
+        results[card.name]=result
+        source_hashes.update({str(p):inputs.sha(p) for p in (marker_path,result_path)})
+    return results,source_hashes
+
+
+def gap_device_evidence(cards, args):
+    """Compara os dispositivos registrados em três artefatos, sem inferir equivalência."""
+    rows = []
+    test_config = args.independent_audit_dir/'audit_config.json'
+    test_device = inputs.read_json(test_config).get('device') if test_config.is_file() else None
+    for card in cards:
+        if not card.validation:
+            continue
+        val_device = card.validation.get('device')
+        metadata = sorted(p for p in card.files if p.name=='metadata.json' and p.parent.name==card.name)
+        val_sources = []
+        for path in metadata:
+            audit = inputs.read_json(path)
+            check(str(audit['device'])==str(val_device),f'Dispositivo da validação diverge em {path}')
+            cfg = path.parent.parent/'audit_config.json'
+            if cfg.is_file():
+                check(str(inputs.read_json(cfg)['device'])==str(val_device),f'Dispositivo diverge em {cfg}')
+                val_sources.append(str(cfg))
+            val_sources.append(str(path))
+        for scope in args.datasets:
+            if not (row := card.tests.get(scope)):
+                continue
+            marker = args.independent_audit_dir/card.name/scope/'completed.json'
+            prior = inputs.read_json(marker)['provenance']
+            independent = row.get('device')
+            if test_device is not None:
+                check(str(test_device)==str(independent),f'Dispositivo do teste diverge em {marker}')
+            if prior.get('validation_device') is not None:
+                check(str(prior['validation_device'])==str(val_device),f'Dispositivo da validação diverge em {marker}')
+            evidence = ('ausente' if not val_device or not independent else 'diferença registrada'
+                        if str(val_device)!=str(independent) else 'mesmo dispositivo registrado')
+            rows.append(dict(**identity(card,scope),validation_device=val_device,test_device=independent,
+                             device_evidence=evidence,validation_artifacts=';'.join(val_sources),
+                             test_config=str(test_config) if test_config.is_file() else '',test_marker=str(marker),
+                             weights_sha256=row['weights_sha256'],validation_fingerprint=row['validation_fingerprint'],
+                             matching_algorithm=row.get('matching_algorithm')))
+    return pd.DataFrame(rows)
 
 
 def read_audit(card, path, filename, threshold='validation_optimal'):
@@ -472,7 +586,7 @@ def frames(records):
             for key, value in records.items()}
 
 
-def collect(args, cards):
+def collect(args, cards, gap_validation=None):
     manifest = {scope: {} for scope in ('val', *inputs.TESTS)}
     for row in inputs.read_csv(args.manifest):
         if row['role'] in manifest:
@@ -512,8 +626,13 @@ def collect(args, cards):
             meta = identity(card, scope)
             for metric in args.metrics:
                 if metric in base.PERFORMANCE:
-                    value, reason = gap(card, scope, metric)
-                    data['gaps'].append(dict(**meta, metric=metric, gap_pp=value, reason=reason))
+                    complement = gap_validation is not None and card.mode=='generic'
+                    validation = gap_validation.get(card.name,{}) if complement else None
+                    value, reason = gap(card, scope, metric,validation=validation)
+                    record_gap=dict(**meta, metric=metric, gap_pp=value, reason=reason)
+                    if gap_validation is not None:
+                        record_gap['validation_source'] = 'complementar_cpu' if complement else 'original'
+                    data['gaps'].append(record_gap)
             try:
                 key = (card.mode, card.source, scope)
                 if key not in memo:
@@ -584,63 +703,95 @@ def errors_by_model(images):
                          for key, rows in images.groupby(META, sort=False)])
 
 
+AUGMENTATION_CHARTS = ('pares', 'dumbbell', 'boxplot', 'diferencas', 'media_dp', 'direcao')
+
+
+def augmentation_axis(ax, kind, data, metric, args, *, individual=False):
+    names = [base.SOURCES[s][0] for s in args.sources]
+    groups = [data[(data.source == s) & data.delta.notna()] for s in args.sources]
+    positions = np.arange(len(names))
+    cost = metric in base.EFFICIENCY
+    titles = ('Pares ON / OFF', 'Dumbbell por seed', 'Boxplot das diferenças',
+              'Diferenças individuais', 'Média ± DP amostral',
+              'Aumento, empate e redução' if cost else 'Ganhos, empates e perdas')
+    if kind != 'dumbbell':
+        ax.set_xticks(positions, names)
+    for i, (source, group) in enumerate(zip(args.sources, groups)):
+        color = base.SOURCES[source][1]
+        if kind in ('pares','dumbbell','diferencas'):
+            for row in group.itertuples():
+                slot = i+(args.seeds.index(row.seed)-(len(args.seeds)-1)/2)*.105
+                if kind == 'pares':
+                    ax.plot([2*i,2*i+1],[row.off,row.on],color=color,alpha=.4)
+                    for j, (value, aug) in enumerate(((row.off,'off'),(row.on,'on'))):
+                        base.marked(ax,2*i+j,value,row.seed,source,aug)
+                elif kind == 'dumbbell':
+                    ax.plot([row.off,row.on],[slot,slot],color=color,alpha=.58)
+                    base.marked(ax,row.off,slot,row.seed,source,'off')
+                    base.marked(ax,row.on,slot,row.seed,source,'on')
+                else:
+                    base.marked(ax,slot,row.delta,row.seed,source,'on')
+        if kind == 'diferencas':
+            ax.text(i,.97,f'{len(group)}/{len(args.seeds)}',transform=ax.get_xaxis_transform(),
+                    ha='center',va='top',fontsize=10)
+        if kind == 'media_dp' and len(group):
+            stat=base.statistics(group.delta)
+            ax.errorbar(i,stat['mean'],yerr=stat['sd'],marker='o',color=color,capsize=4)
+        if kind == 'boxplot' and len(group):
+            item=ax.boxplot([group.delta],positions=[i],widths=.5,patch_artist=True,manage_ticks=False)
+            item['boxes'][0].set(facecolor=color,alpha=.44)
+    if kind in ('boxplot','diferencas','media_dp'):
+        ax.axhline(0,color='#64748B',linewidth=.7)
+        ax.set_ylabel(data.unit.iloc[0])
+    if kind == 'pares':
+        ax.set_xticks(range(2*len(names)),[f'{name}\n{aug}' for name in names for aug in ('OFF','ON')])
+        ax.set_ylim(0,100) if not cost else None
+        ax.set_ylabel('%' if not cost else data.unit.iloc[0])
+    if kind == 'dumbbell':
+        ax.set_yticks(positions,names)
+        ax.set_xlim(0,100) if not cost else None
+        ax.set_xlabel('%' if not cost else data.unit.iloc[0])
+    if kind == 'direcao':
+        bottom=np.zeros(len(names))
+        labels=('Aumento','Empate','Redução') if cost else ('Ganho','Empate','Perda')
+        colors=('#D97706','#64748B','#2563EB') if cost else ('#16A34A','#64748B','#DC2626')
+        for key,label,color in zip(('ganho','empate','perda'),labels,colors):
+            values=np.array([int(gr.outcome.eq(key).sum()) for gr in groups])
+            ax.bar(positions,values,bottom=bottom,label=label,color=color,width=.57)
+            bottom += values
+        ax.legend(ncols=3,fontsize=10,loc='upper center')
+        ax.set_ylim(0,len(args.seeds)+1.1)
+    if kind == 'pares' or (individual and kind in ('dumbbell','diferencas')):
+        handles=base.seed_legend(args.seeds)
+        if individual and kind in ('pares','dumbbell'):
+            handles=base.aug_legend()+handles
+        ax.legend(handles=handles,ncols=len(handles),fontsize=9,loc='lower center')
+    ax.set_title(titles[AUGMENTATION_CHARTS.index(kind)],fontsize=12 if individual else 11)
+    ax.tick_params(labelsize=11 if individual else 9)
+    ax.grid(axis='y',alpha=.18)
+
+
 def augmentation_plots(writer, pairs, stats, args):
     for (scope, metric), data in pairs.groupby(['evaluation', 'metric'], sort=False):
-        if args.pilot and (metric, scope) != ('map50_95', 'validation' if 'validation' in args.datasets else args.datasets[0]):
+        focus = ('map50_95', 'validation' if 'validation' in args.datasets else args.datasets[0])
+        if args.pilot and (metric, scope) != focus and not (args.revision_pilot and (metric,scope)==('training_time','training')):
             continue
         fig, axes = plt.subplots(2, 3, figsize=(12.8, 7.2), layout='constrained')
-        names = [base.SOURCES[s][0] for s in args.sources]
-        by_source = [data[(data.source == s) & data.delta.notna()] for s in args.sources]
-        positions = np.arange(len(names))
-        for i, (source, group) in enumerate(zip(args.sources, by_source)):
-            color = base.SOURCES[source][1]
-            for row in group.itertuples():
-                axes[0, 0].plot([2*i, 2*i+1], [row.off, row.on], color=color, alpha=.4)
-                base.marked(axes[0, 0], 2*i, row.off, row.seed, source, 'off')
-                base.marked(axes[0, 0], 2*i+1, row.on, row.seed, source, 'on')
-                slot = i+(args.seeds.index(row.seed)-(len(args.seeds)-1)/2)*.105
-                axes[0, 1].plot([row.off, row.on], [slot, slot], color=color, alpha=.58)
-                base.marked(axes[0, 1], row.off, slot, row.seed, source, 'off')
-                base.marked(axes[0, 1], row.on, slot, row.seed, source, 'on')
-                base.marked(axes[1, 0], slot, row.delta, row.seed, source, 'on')
-            stat = base.statistics(group.delta)
-            if stat['mean'] is not None:
-                axes[1, 1].errorbar(i, stat['mean'], yerr=stat['sd'], marker='o', color=color, capsize=4, zorder=3)
-                bp = axes[0, 2].boxplot([group.delta], positions=[i], widths=.5, patch_artist=True, manage_ticks=False)
-                bp['boxes'][0].set_facecolor(color)
-                bp['boxes'][0].set_alpha(.44)
-            axes[1, 0].text(i, .97, f'{len(group)}/{len(args.seeds)}', transform=axes[1, 0].get_xaxis_transform(),
-                            ha='center', va='top', fontsize=8)
-        axes[0, 0].set_xticks([i for i in range(2*len(names))], [f'{name}\n{aug}' for name in names for aug in ('OFF', 'ON')], fontsize=8)
-        axes[0, 1].set_yticks(positions, names)
-        for ax in (axes[0, 2], axes[1, 0], axes[1, 1], axes[1, 2]):
-            ax.set_xticks(positions, names)
-        for ax in (axes[0, 2], axes[1, 0], axes[1, 1]):
-            ax.axhline(0, color='#64748B', linewidth=.7)
-            ax.set_ylabel(data.unit.iloc[0])
-        names_out = [('ganho', '#16A34A'), ('empate', '#64748B'), ('perda', '#DC2626')]
-        bottom = np.zeros(len(names))
-        for key, color in names_out:
-            values = np.array([int(group.outcome.eq(key).sum()) for group in by_source])
-            axes[1, 2].bar(positions, values, bottom=bottom, label=key.capitalize(), color=color, width=.57)
-            bottom += values
-        axes[1, 2].legend(ncols=3, fontsize=7, loc='upper center')
-        axes[1, 2].set_ylim(0, len(args.seeds)+1.1)
-        if metric in base.PERFORMANCE:
-            axes[0, 0].set_ylim(0, 100)
-            axes[0, 1].set_xlim(0, 100)
-            axes[0, 0].set_ylabel('%')
-            axes[0, 1].set_xlabel('%')
-        for ax, caption in zip(axes.flat, ('Pares ON / OFF', 'Dumbbell por seed', 'Boxplot das diferenças',
-                                          'Diferenças individuais', 'Média ± DP amostral', 'Ganhos, empates e perdas')):
-            ax.set_title(caption, fontsize=10)
-            ax.grid(axis='y', alpha=.18)
-        axes[0, 0].legend(handles=base.seed_legend(args.seeds), ncols=min(len(args.seeds), 5), fontsize=6, loc='lower center')
+        for ax,kind in zip(axes.flat,AUGMENTATION_CHARTS):
+            augmentation_axis(ax,kind,data,metric,args)
         valid = int(data.delta.notna().sum())
         writer.save(fig, REPS['04']+'/paired', f'{scope}_{metric}', title=f'{base.DATASETS.get(scope, "Treinamento")} · {METRICS[metric]}',
                     rep='04', metric=metric, dataset=scope, n=valid, expected=len(data),
-                    note='Diferenças ON − OFF · Ganho indica aumento da métrica, inclusive para duração.',
+                    note='Diferenças ON − OFF · valores positivos indicam aumento do indicador.',
                     priority=scope == 'validation' and metric == 'map50_95')
+        if not args.pilot or args.revision_pilot:
+            for kind in AUGMENTATION_CHARTS:
+                fig,ax=plt.subplots(figsize=(12.8,7.2),layout='constrained')
+                augmentation_axis(ax,kind,data,metric,args,individual=True)
+                writer.save(fig,REPS['04']+'/individual',f'{scope}_{metric}_{kind}',
+                            title=f'{base.DATASETS.get(scope,"Treinamento")} · {METRICS[metric]}',rep='04',
+                            metric=metric,dataset=scope,n=valid,expected=len(data),note='Comparação pareada ON − OFF.',
+                            priority=scope=='validation' and metric=='map50_95')
     if args.pilot:
         return
     for metric in args.metrics:
@@ -669,7 +820,7 @@ def heatmap(data, rows, columns, key, *, label, row_name, symmetric=False):
     for i, j in np.ndindex(matrix.shape):
         value, n = matrix[i, j], sizes.iloc[i,j]
         shade = cmap(mesh.norm(value))[:3] if np.isfinite(value) else (1,1,1)
-        ax.text(j+.5, i+.5, f'{value:.2f}\nn={int(n)}' if np.isfinite(value) else '—', fontsize=9,
+        ax.text(j+.5, i+.5, f'{base.pt_number(value)}\nn={int(n)}' if np.isfinite(value) else '—', fontsize=9,
                 color='white' if np.dot(shade, [.21,.71,.08]) < .45 else '#0F172A', ha='center', va='center')
     bar = fig.colorbar(mesh, ax=ax, label=label)
     bar.solids.set_rasterized(False)
@@ -724,6 +875,10 @@ def generalization_plots(writer, raw, stats, detailed, args):
             writer.save(fig,REPS['05']+'/gaps',f'gap_{metric}',title=f'Gap descritivo · {METRICS[metric]}',rep='05',
                         metric=metric,dataset=';'.join(scopes),n=len(valid),expected=len(order)*len(args.seeds)*len(scopes))
     if args.pilot:
+        if args.revision_pilot:
+            scope=next((d for d in args.datasets if d in inputs.TESTS),None)
+            if scope:
+                detail_plot(writer,detailed,scope,args)
         return
     for scope in args.datasets:
         detail_plot(writer, detailed, scope, args)
@@ -735,6 +890,7 @@ def detail_plot(writer, detailed, scope, args):
     if not density.empty:
         data = density[density.evaluation.eq(scope)]
         if len(data):
+            support = density_tick_labels(data, args.min_density_images)
             fig, axes = datasets.panel(4, 2)
             for ax, key, caption in zip(axes, (*SCORES, 'fp_per_image'),
                     ('Precision operacional (%)','Recall operacional (%)','F1 operacional (%)','FP por imagem')):
@@ -746,13 +902,13 @@ def detail_plot(writer, detailed, scope, args):
                             markerfacecolor=base.SOURCES[s][1] if a=='on' else 'white', ms=4)
                 if key in SCORES:
                     ax.set_ylim(0, 100)
-                ax.set_xticks(range(len(datasets.DENSITY_NAMES)), datasets.DENSITY_NAMES)
+                ax.set_xticks(range(len(datasets.DENSITY_NAMES)), support, fontsize=9)
                 ax.set_title(caption)
-            axes[-1].legend(fontsize=7)
+            axes[-1].legend(fontsize=9)
             writer.save(fig, REPS['05']+'/density', scope, title=f'Densidade · {base.DATASETS[scope]}',
                         rep='05', metric='density', dataset=scope, n=data.run.nunique(), expected=expected,
-                        note=f'Mínimo de {args.min_density_images} imagens por faixa, por modelo. Ausências ficam em branco.')
-    if not conf.empty:
+                        note=f'n = imagens por faixa e modelo · * suporte abaixo de {args.min_density_images}.')
+    if not conf.empty and not args.revision_pilot:
         data = conf[conf.evaluation.eq(scope)]
         if len(data):
             for fields, name in [(SCORES,'metricas'), (COUNTS,'contagens')]:
@@ -787,11 +943,11 @@ def detail_plot(writer, detailed, scope, args):
                                       vmin=0,vmax=100)
                 ax.invert_yaxis()
                 ax.set_yticks(np.arange(len(labels))+.5, labels)
-                ax.set_xticks(np.arange(len(order))+.5, list(map(str,order)))
+                ax.set_xticks(np.arange(len(order))+.5, [str(n).replace('.',',') for n in order])
                 fig.colorbar(chart,ax=ax,label='%').solids.set_rasterized(False)
                 writer.save(fig,REPS['05']+'/confidence',f'{scope}_heatmap_{key}',title=f'{METRICS[key]} · {base.DATASETS[scope]}',
                             rep='05',metric=key,dataset=scope,n=data.run.nunique(),expected=expected)
-    if not per_image.empty and len(data := per_image[per_image.evaluation.eq(scope)]):
+    if not args.revision_pilot and not per_image.empty and len(data := per_image[per_image.evaluation.eq(scope)]):
         fig, axes = datasets.panel(4,2)
         group_order = base.labels(args)
         for ax, key, title in zip(axes, ('fp','fn','missed_gt','incorrect_predictions'),
@@ -817,14 +973,44 @@ def detail_plot(writer, detailed, scope, args):
         writer.save(fig,REPS['05']+'/spatial',scope,title=f'Recall espacial · {base.DATASETS[scope]}',
                     rep='05',metric='recall_spatial',dataset=scope,n=data.run.nunique(),expected=expected,
                     note=f'Exposições GT somadas entre modelos; mínimo {args.min_support} por célula. Origem superior esquerda.')
+        by_config = spatial_configurations(data,args.min_support)
+        fig,axes=datasets.panel(len(base.labels(args)),3)
+        for ax,(source,aug) in zip(axes,base.labels(args)):
+            view=by_config[(by_config.source==source)&(by_config.augmentation==aug)]
+            matrix=view.recall_pct.to_numpy().reshape(grid,grid) if len(view) else np.full((grid,grid),np.nan)
+            mesh=spatial_axis(fig,ax,matrix,f'{base.SOURCES[source][0]} {aug.upper()}',limit=100,colorbar=False)
+        fig.colorbar(mesh,ax=axes,shrink=.8,label='Recall (%)').solids.set_rasterized(False)
+        writer.save(fig,REPS['05']+'/spatial',f'{scope}_configuracoes',
+                    title=f'Recall espacial por configuração · {base.DATASETS[scope]}',rep='05',
+                    metric='recall_spatial_by_configuration',dataset=scope,n=data.run.nunique(),expected=expected,
+                    note=f'Escala comum de 0 a 100%. Cinza: menos de {args.min_support} exposições GT na célula.')
 
 
-def spatial_axis(fig, ax, matrix, title, limit=None):
+def density_tick_labels(data, minimum):
+    coverage=data.groupby('density').images.agg(['min','max']).reindex(datasets.DENSITY_NAMES)
+    labels=[]
+    for band, (low,high) in zip(datasets.DENSITY_NAMES, coverage.itertuples(index=False,name=None)):
+        text='—' if pd.isna(low) else str(int(low)) if low==high else f'{int(low)}–{int(high)}'
+        labels.append(f'{band}\nn={text}' + ('*' if pd.notna(low) and low<minimum else ''))
+    return labels
+
+
+def spatial_configurations(data, minimum):
+    if data.empty:
+        return pd.DataFrame()
+    pooled=data.groupby(['evaluation','source','augmentation','row','col'],sort=True)[['gt','tp','fn']].sum().reset_index()
+    pooled['recall_pct']=100*pooled.tp/pooled['gt'].where(pooled['gt']>=minimum)
+    return pooled
+
+
+def spatial_axis(fig, ax, matrix, title, limit=None, colorbar=True):
     edges = np.linspace(0,1,len(matrix)+1)
     mesh = ax.pcolormesh(edges,edges,np.ma.masked_invalid(matrix),
                         cmap=plt.colormaps['viridis'].with_extremes(bad='#E2E8F0'),vmin=0,vmax=limit)
     ax.set(ylim=(1,0),xlim=(0,1),title=title,aspect='equal')
-    fig.colorbar(mesh,ax=ax,shrink=.75).solids.set_rasterized(False)
+    if colorbar:
+        fig.colorbar(mesh,ax=ax,shrink=.75).solids.set_rasterized(False)
+    return mesh
 
 
 def paint_boxes(ax, values, order):
@@ -842,6 +1028,9 @@ def localization_plots(writer, data, args):
         return
     expected = len(base.labels(args))*len(args.seeds)
     scopes = [scope for scope in args.datasets if scope in inputs.TESTS and scope in stats.evaluation.unique()]
+    regions_by_scope={scope:loc_cells(pairs[pairs.evaluation.eq(scope)],args.grid_size,args.min_support)
+                      for scope in scopes}
+    shared_error_limit=spatial_error_limit(regions_by_scope)
     for scope in scopes[:1] if args.pilot else scopes:
         selected = pairs[pairs.evaluation.eq(scope)]
         centers = stats[(stats.evaluation.eq(scope)) & stats.metric.eq('center_px') & stats.weighting.eq('instância')]
@@ -873,6 +1062,33 @@ def localization_plots(writer, data, args):
                     rep='06',metric='center_px;iou;recall',dataset=scope,n=centers.run.nunique(),expected=expected,
                     note='Erros condicionados aos TPs. Histogramas juntam os pares; boxplot e dispersão usam um valor por modelo.',
                     priority=True)
+        if not args.pilot or args.revision_pilot:
+            fig,axes=datasets.panel(2,2)
+            edges=np.linspace(0,5,26)
+            for s,a in group_order:
+                values=selected.loc[(selected.source==s)&(selected.augmentation==a),'center_px']
+                color=base.SOURCES[s][1]
+                style='-' if a=='on' else '--'
+                name=f'{base.SOURCES[s][0]} {a.upper()}'
+                axes[0].stairs(near_zero_percent(values,edges),edges,color=color,linestyle=style,label=name)
+                x,y=datasets.ecdf(values)
+                axes[1].step(x,y,where='post',color=color,linestyle=style,label=name)
+            for ax,title,ylabel in zip(axes,('Frequência por faixa','Distribuição acumulada'),
+                                           ('% de todos os TPs','% acumulado de todos os TPs')):
+                ax.set(xlim=(0,5),title=title,xlabel='Erro de centro (px originais)',ylabel=ylabel)
+                ax.legend(fontsize=9)
+            axes[1].set_ylim(0,100)
+            writer.save(fig,REPS['06']+'/center',f'{scope}_zoom_0_5',
+                        title=f'Erros próximos de zero · {base.DATASETS[scope]}',rep='06',
+                        metric='center_px',dataset=scope,n=centers.run.nunique(),expected=expected,
+                        note='Janela de 0 a 5 px. O denominador inclui todos os TPs, também fora da janela.')
+            matrix=regions_by_scope[scope].mean_px.to_numpy().reshape(args.grid_size,args.grid_size)
+            fig,ax=plt.subplots(figsize=(12.8,7.2),layout='constrained')
+            spatial_axis(fig,ax,matrix,'Erro de centro médio (px)',limit=shared_error_limit)
+            writer.save(fig,REPS['06']+'/spatial',scope,title=f'Erro espacial dos TPs · {base.DATASETS[scope]}',
+                        rep='06',metric='center_px',dataset=scope,n=centers.run.nunique(),expected=expected,
+                        note=f'Escala comum de 0 a {base.pt_number(shared_error_limit)} px nos testes selecionados. '
+                             f'Mínimo de {args.min_support} pares por célula.')
         if args.pilot:
             continue
         fig, axes = datasets.panel(4,2)
@@ -913,13 +1129,6 @@ def localization_plots(writer, data, args):
         writer.save(fig,REPS['06']+'/size',scope,title=f'Cobertura e localização por tamanho · {base.DATASETS[scope]}',
                     rep='06',metric='size',dataset=scope,n=centers.run.nunique(),expected=expected,
                     note='Recall inclui todos os GTs da faixa. Erro e IoU incluem apenas os pares.')
-        grid = args.grid_size
-        regions = loc_cells(selected, grid, args.min_support)
-        fig, ax = plt.subplots(figsize=(12.8,7.2),layout='constrained')
-        spatial_axis(fig, ax, regions.mean_px.to_numpy().reshape(grid,grid),'Erro de centro médio (px)')
-        writer.save(fig,REPS['06']+'/spatial',scope,title=f'Erro espacial dos TPs · {base.DATASETS[scope]}',
-                    rep='06',metric='center_px',dataset=scope,n=centers.run.nunique(),expected=expected,
-                    note=f'Origem superior esquerda. Mínimo {args.min_support} pares por célula.')
         if selected.width_error_px.notna().any():
             fig,axes = datasets.panel(3,3)
             for ax,key,title in zip(axes,('width_error_px','height_error_px','area_ratio'),
@@ -940,6 +1149,16 @@ def loc_cells(pairs, grid, minimum):
     result['count'] = result['count'].fillna(0).astype(int)
     result['mean_px'] = result['mean'].where(result['count'].ge(minimum))
     return result.drop(columns='mean').reset_index()
+
+
+def spatial_error_limit(regions):
+    finite=[value for region in regions.values() for value in region.mean_px.dropna()]
+    return max(max(finite,default=1.),.001)
+
+
+def near_zero_percent(values, edges):
+    counts=np.histogram(values,bins=edges)[0]
+    return counts*(100/len(values)) if len(values) else np.full(len(counts),np.nan)
 
 
 def select_examples(images, criterion, n, seed):
@@ -1021,7 +1240,9 @@ def overlapping_gt(gt):
 
 def draw_board(img, image, selected, cards, scope, crop=None):
     h,w=img.shape[:2]
-    chart,axes=datasets.panel(len(selected)+1,4)
+    chart=plt.figure(figsize=(12.8,7.2),layout='constrained')
+    grid=chart.add_gridspec((len(selected)+1)//2,3,width_ratios=(1.1,1,1))
+    axes=[chart.add_subplot(grid[:,0]),*(chart.add_subplot(grid[i//2,i%2+1]) for i in range(len(selected)))]
     gt=selected[0][1][2]
     entries=[(None, (None,None,gt,pd.DataFrame())),*selected]
     for ax,(run,(counts,pairs,boxes,predictions)) in zip(axes,entries):
@@ -1030,8 +1251,8 @@ def draw_board(img, image, selected, cards, scope, crop=None):
         part=boxes[boxes.image.eq(image)]
         for b in part.itertuples():
             status='GT' if run is None else 'TP' if b.detected else 'FN'
-            color=COLORS['GT'] if run is not None and b.detected and not predictions.empty else COLORS[status]
-            ax.add_patch(Rectangle(bounds_for(b,w,h)[:2],*bounds_for(b,w,h)[2:],fill=False,edgecolor=color,lw=.8))
+            ax.add_patch(Rectangle(bounds_for(b,w,h)[:2],*bounds_for(b,w,h)[2:],fill=False,
+                                   edgecolor=COLORS[status],lw=.95,linestyle='--' if run is not None else '-'))
         if run is None:
             title=f'GT · {len(part)} anotações'
         else:
@@ -1046,18 +1267,19 @@ def draw_board(img, image, selected, cards, scope, crop=None):
                 ax.scatter(matched.pred_center_x,matched.pred_center_y,c=COLORS['TP'],marker='+',s=13,linewidth=.65)
             card=cards[run]
             scores=operational(counters.tp,counters.fp,counters.fn)
-            text=' / '.join('—' if v is None else f'{v:.1%}' for v in scores.values())
+            text=' / '.join('—' if v is None else f'{base.pt_number(v*100,1)}%' for v in scores.values())
             title=(f'{base.SOURCES[card.source][0]} {card.augmentation.upper()} · seed {card.seed}'
-                   f' · conf. {float(card.tests[scope]["confidence"]):.3f}\n'
+                   f' · conf. {base.pt_number(float(card.tests[scope]["confidence"]),3)}\n'
                    f'GT {counters.gt_instances} · TP {counters.tp} · FP {counters.fp} · FN {counters.fn}\n'
                    f'P/R/F1 {text}')
-        ax.set_title(title,fontsize=8)
+        ax.set_title(title,fontsize=10,pad=4)
         if crop:
             ax.set(xlim=crop[:2],ylim=(crop[3],crop[2]))
     full = all(not payload[3].empty for _,payload in selected)
-    footer=('GT cinza · TP verde · FP âmbar · FN vermelho' if full else
-            'Caixas GT: TP verde, FN vermelho. Cruz verde: centro previsto. FP sem coordenadas aparece apenas na contagem.')
-    chart.supxlabel(footer+(' · Recorte ampliado para apresentação.' if crop else ''),fontsize=8)
+    footer='Referência: caixa GT cinza. Nos modelos: GT pareado em verde tracejado, FN em vermelho tracejado.'
+    footer+= ('\nCaixa prevista contínua: TP verde, FP âmbar.' if full else
+              '\nCruz verde: centro previsto. Caixa contínua: previsão com cantos disponíveis. FP sem coordenadas: apenas contagem.')
+    chart.supxlabel(footer+(' · Recorte ampliado para apresentação.' if crop else ''),fontsize=9)
     return chart, full
 
 
@@ -1069,6 +1291,11 @@ def qualitative_plots(writer, board, cards, manifest, args, files, output):
         scope_list=scope_list[:1]
     pdf_path=output/writer.mode/REPS['07']/'apendice_qualitativo.pdf'
     pdf_path.parent.mkdir(parents=True,exist_ok=True)
+    replay = pd.read_csv(args.qualitative_selection) if args.qualitative_selection else pd.DataFrame()
+    if args.qualitative_selection:
+        files[str(args.qualitative_selection)]=inputs.sha(args.qualitative_selection)
+        keys=['run','dataset','image','criterion','variant']
+        check(not replay.duplicated(keys).any(),'Seleção qualitativa de referência contém duplicatas')
     with (PdfPages(pdf_path) if 'pdf' in args.formats and not args.pilot else nullcontext()) as appendix:
         for scope in scope_list:
             selected=[(name,payload) for (name,test),payload in board.items() if test==scope and name in by_name
@@ -1083,10 +1310,22 @@ def qualitative_plots(writer, board, cards, manifest, args, files, output):
                 check(set(args.images)<=set().union(*(set(m) for m in manifest.values())),
                       'Identificador de imagem não existe no manifesto')
                 table=table[table.image.isin(args.images)]
-            for criterion in ('random',) if args.pilot else args.criteria:
+            criteria=('random','small') if args.revision_pilot else ('random',) if args.pilot else args.criteria
+            for criterion in criteria:
                 if criterion=='appearance' and scope!='test_blue':
                     continue
-                for selection in select_examples(table,criterion,1 if args.pilot else args.examples,args.selection_seed).itertuples():
+                prior = replay[(replay.dataset==scope)&(replay.criterion==criterion)] if len(replay) else replay
+                if args.qualitative_selection:
+                    named = list(dict.fromkeys(prior.image))
+                    if args.images:
+                        named = [name for name in named if name in args.images]
+                    if args.pilot:
+                        named = named[:1]
+                    check(set(named)<=set(table.image),'Imagem da seleção aprovada indisponível na cobertura atual')
+                    chosen=table.set_index('image').loc[named].reset_index()
+                else:
+                    chosen=select_examples(table,criterion,1 if args.pilot else args.examples,args.selection_seed)
+                for selection in chosen.itertuples():
                     name=selection.image
                     original=datasets.original_path(args,manifest[scope][name])
                     digest=inputs.sha(original)
@@ -1096,10 +1335,18 @@ def qualitative_plots(writer, board, cards, manifest, args, files, output):
                         img=np.asarray(source.convert('RGB'))
                     crop=zoom_region(selected,name,criterion,img.shape[1],img.shape[0])
                     title=f'{base.DATASETS[scope]} · {name} · {criterion_name(criterion)}'
-                    for variant, zoom in [('quadro',None),('recorte',crop)] if crop and not args.pilot else [('quadro',None)]:
+                    variants=[('quadro',None),('recorte',crop)] if crop and (not args.pilot or args.revision_pilot) else [('quadro',None)]
+                    approved = prior[prior.image==name] if len(prior) else prior
+                    if args.qualitative_selection:
+                        check(set(approved.sha256)=={digest},'SHA da imagem diverge da seleção aprovada')
+                        check(set(approved.run)=={model for model,_ in selected},'Modelos divergem da seleção aprovada')
+                        check(set(approved.variant)=={variant for variant,_ in variants},'Variantes divergem da seleção aprovada')
+                    ordered=sorted(selected,key=lambda item:(tuple(base.SOURCES).index(by_name[item[0]].source),
+                                                               args.seeds.index(by_name[item[0]].seed),by_name[item[0]].augmentation))
+                    for variant, zoom in variants:
                         # Limita cada página a seis modelos; as imagens permanecem iguais.
-                        for page in range(0,len(selected),6):
-                            cohort=selected[page:page+6]
+                        for page in range(0,len(ordered),6):
+                            cohort=ordered[page:page+6]
                             fig,full=draw_board(img,name,cohort,by_name,scope,zoom)
                             if appendix:
                                 fig.suptitle(title+(' · Recorte' if zoom else ''),fontweight='bold')
@@ -1109,8 +1356,9 @@ def qualitative_plots(writer, board, cards, manifest, args, files, output):
                                 dataset=scope,n=len(cohort),expected=len(cohort),priority=criterion=='random' and page==0,
                                 preliminary=not full)
                             for model,payload in cohort:
+                                recorded_seed=(approved.selection_seed.iloc[0] if len(approved) else args.selection_seed)
                                 rows.append(dict(run=model,dataset=scope,image=name,criterion=criterion,
-                                   selection_seed=args.selection_seed if criterion in ('random','appearance') else None,
+                                   selection_seed=recorded_seed if criterion in ('random','appearance') else None,
                                    directed=criterion not in ('random','appearance'),file=filename,variant=variant,
                                    gt=selection.gt_instances,confidence=by_name[model].tests[scope]['confidence'],
                                    full_predictions=not payload[3].empty,
@@ -1147,6 +1395,8 @@ def parser():
         cli.add_argument(f'--{name}',type=Path,default=inputs.ROOT/path)
     for name in ('analysis-dir','dataset-analysis-dir','prediction-audit-dir'):
         cli.add_argument(f'--{name}',type=Path)
+    cli.add_argument('--gap-validation-csv',type=Path,help='Auditoria CPU complementar, usada exclusivamente nos gaps da Representação 05.')
+    cli.add_argument('--qualitative-selection',type=Path,help='Reutiliza imagens, variantes, modelos e hashes do CSV aprovado.')
     cli.add_argument('--formats',nargs='+',choices=('png','pdf','svg'),default=('png','pdf','svg'))
     cli.add_argument('--dpi',type=int,default=300)
     cli.add_argument('--grid-size',type=int,default=20)
@@ -1163,6 +1413,7 @@ def parser():
     cli.add_argument('--allow-partial',action='store_true')
     cli.add_argument('--dry-run',action='store_true')
     cli.add_argument('--pilot',action='store_true',help='Gera uma figura piloto de cada representação ativa.')
+    cli.add_argument('--revision-pilot',action='store_true',help='Gera as amostras visuais da Revisão 02, sem inferência.')
     return cli
 
 
@@ -1178,7 +1429,10 @@ def arguments(argv):
         if len(values)!=len(set(values)):
             p.error(f'Seleção duplicada: {attr}')
         setattr(args,attr,tuple(key for key in order if key in values))
-    if args.pilot:
+    if args.revision_pilot:
+        args.pilot=True
+        args.mode='generic'
+    if args.pilot and not args.revision_pilot:
         args.metrics=('map50_95',)
     for name,path in vars(args).items():
         if isinstance(path,Path):
@@ -1200,13 +1454,19 @@ def readme(path,args):
         'ON − OFF com mesma taxonomia, origem, seed, dataset e parâmetros de treino compatíveis. '
         f'Empates usam |Δ| ≤ {args.tie_tolerance:g}, nas unidades do gráfico. '
         'd_z é média das diferenças dividida pelo DP amostral; indisponível quando DP é nulo ou há menos de dois pares. '
-        'Ganhos significam aumento da métrica, inclusive para custo. As origens são analisadas separadamente.\n\n'
+        'Indicadores de custo são descritos como aumento, empate ou redução. As origens são analisadas separadamente.\n\n'
         '## 05 · Generalização\n'
         'Perfis usam mAP de validação da melhor época e mAP de teste do baseline corrigido, com procedência distinta. '
         'Gaps exigem o mesmo checkpoint e configuração, inclusive dispositivo. Quando compatível, o mAP da '
         'validação vem do baseline da própria auditoria, preservando o checkpoint avaliado. '
         'Os gaps são descritivos e a validação é mista Real/Synthetic. Os limiares de teste permanecem '
-        'escolhidos na validação. O Test Blue investiga mudança de aparência com limitação de independência espacial. '
+        'escolhidos na validação. A tabela gap_device_evidence.csv registra os dispositivos e os artefatos. '
+        'Para completar o recorte Generic v01, execute futuramente em CPU apenas a validação dos 18 checkpoints '
+        'auditados em GPU, com os mesmos pesos, split, resolução, batch, precisão, pós-processamento e baseline '
+        'do teste corrigido. Calcule as métricas operacionais no limiar já congelado em cada teste '
+        '(um valor por modelo, sem reotimização). Verifique hashes, protocolo e fingerprints, publique a '
+        'validação complementar em pasta separada e use --gap-validation-csv exclusivamente nos gaps. '
+        'O Test Blue investiga mudança de aparência com limitação de independência espacial. '
         'Faixas de densidade somam TP, FP, FN por modelo antes de calcular as métricas. '
         'Mapas de recall dividem TP por GT; exposições de modelos repetem GTs. '
         'A célula fundo × fundo fica fora da análise.\n\n'
@@ -1242,7 +1502,10 @@ def main(argv=None):
         for issue in conflicts[:15]:
             print(f'CONFLITO {issue["run"]}: {issue["reason"]}')
         return 1
-    data,coverage,issues,files,manifest,board=collect(args,cards)
+    gap_validation,gap_files=load_gap_validation(args,cards)
+    data,coverage,issues,files,manifest,board=collect(args,cards,gap_validation)
+    files.update(gap_files)
+    device_evidence=gap_device_evidence(cards,args) if '05' in args.representations else pd.DataFrame()
     frame=pd.DataFrame(base.observations(cards))
     files.update(verified_previous(args,frame,inputs.sha(args.manifest),manifest))
     frame=frame[frame.metric.isin(args.metrics) & frame.evaluation.isin((*args.datasets,'training'))].copy()
@@ -1259,6 +1522,8 @@ def main(argv=None):
     gaps=data['gaps']
     if len(gaps):
         print('Gaps comparáveis:',int(gaps.gap_pp.notna().sum()),'de',len(gaps))
+    if len(device_evidence):
+        print('Dispositivo por modelo/teste:',device_evidence.device_evidence.value_counts().to_dict())
     for (mode,scope), cohort in coverage.groupby(['mode','evaluation'],sort=False):
         print(f'{mode} / {scope}: auditorias {cohort.audit.sum()}/{len(cohort)}; detalhes {cohort.details.sum()}; '
               f'pares {cohort.matches.sum()}; previsões completas {cohort.full_predictions.sum()}')
@@ -1289,7 +1554,7 @@ def main(argv=None):
                 (root/child).mkdir(parents=True)
             subset=lambda data: data[data['mode'].eq(mode)] if 'mode' in data else data
             view={key:subset(value) for key,value in data.items()}
-            writer=base.Figures(target,args,mode)
+            writer=ReviewFigures(target,args,mode)
             if '04' in args.representations and len(off_on):
                 augmentation_plots(writer,subset(off_on),subset(pair_stats),args)
             if '05' in args.representations:
@@ -1321,6 +1586,8 @@ def main(argv=None):
                 detection_errors_by_model=errors,
                 detection_errors_across_seeds=aggregate_models(errors,groups,
                     ['fp_per_image','fn_per_image','missed_gt','incorrect_predictions']),
+                gap_device_evidence=subset(device_evidence),
+                spatial_recall_by_configuration=spatial_configurations(view['spatial'],args.min_support),
             )
             if len(view['matches']):
                 loc_grid=[loc_cells(group,args.grid_size,args.min_support).assign(evaluation=scope)

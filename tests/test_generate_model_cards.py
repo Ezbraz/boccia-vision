@@ -6,11 +6,13 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from zipfile import ZIP_STORED, ZipFile
 
 from PIL import Image
 import yaml
 
 from scripts import generate_model_cards as cards
+from scripts import export_representations_review as review
 
 
 def write_csv(path, rows):
@@ -36,6 +38,7 @@ class ModelCardsTests(unittest.TestCase):
             '--validation-audit-dir', str(self.root / 'validation'),
             '--independent-audit-dir', str(self.root / 'independent'),
             '--test-summary', str(self.root / 'cpu.csv'),
+            '--matrix-transcriptions', str(self.root / 'matrices.csv'),
             '--output', str(self.root / 'output'),
         ]
         self.args = cards.parser().parse_args(self.cli + ['--sources', 'hybrid', '--augmentation', 'on', '--seeds', '42'])
@@ -49,6 +52,99 @@ class ModelCardsTests(unittest.TestCase):
         write_csv(self.args.manifest, self.manifest_rows)
         self.card = cards.selected_cards(self.args)[0]
         self.make_run(self.card)
+
+    def write_transcription(self, **changes):
+        path = self.card.path / 'confusion_matrix.png'
+        if not path.exists():
+            Image.new('RGB', (6, 6)).save(path)
+        row = dict(run=self.card.name, image_path=str(path), image_sha256=cards.sha(path),
+                   tp=1, fp=7, fn=1, status='verified', orientation=cards.MATRIX_ORIENTATION,
+                   verification='visual_png_absolute') | changes
+        write_csv(self.args.matrix_transcriptions, [row])
+
+    def test_transcribed_matrix_requires_matching_identity_path_hash_and_count(self):
+        self.write_transcription()
+        card = cards.scan_cards(self.args)[0]
+        self.assertEqual([card.original_matrix[k] for k in ('tp', 'fp', 'fn')], [1, 7, 1])
+        for fields, expected in (
+            ({'image_path': 'outro.png'}, 'não pertence'),
+            ({'image_sha256': 'a'*64}, 'SHA-256'),
+            ({'orientation': 'reference_rows'}, 'Orientação'),
+            ({'fn': 2}, 'Instâncias GT'),
+        ):
+            with self.subTest(expected=expected):
+                self.write_transcription(**fields)
+                card = cards.scan_cards(self.args)[0]
+                self.assertTrue(any(expected in reason for reason in card.conflicts))
+                self.assertFalse(card.original_matrix)
+        for fields in ({'status': 'pending'}, {'run': 'outro_modelo'}):
+            self.write_transcription(**fields)
+            card = cards.scan_cards(self.args)[0]
+            self.assertFalse(card.original_matrix)
+            self.assertTrue(any('sem conferência' in reason for reason in card.missing))
+
+    def test_numeric_matrix_takes_precedence_and_checks_orientation(self):
+        self.write_transcription(image_sha256='a'*64)
+        path = self.card.path / 'confusion_matrix.csv'
+        rows = [dict(predicted_true='ball', ball=1, background=5),
+                dict(predicted_true='background', ball=1, background='')]
+        write_csv(path, rows)
+        result = cards.scan_cards(self.args)[0]
+        self.assertEqual(result.original_matrix['verification'], 'numeric_absolute_csv')
+        self.assertEqual(result.original_matrix['fp'], 5)
+        write_csv(path, rows[::-1])
+        self.assertTrue(any('Orientação inválida' in item for item in cards.scan_cards(self.args)[0].conflicts))
+
+    def test_both_tables_and_map_legend_keep_metrics(self):
+        self.write_transcription()
+        self.write_validation([self.validation_row()])
+        card = cards.scan_cards(self.args)[0]
+        original_metrics = dict(card.peak)
+        original_validation = dict(card.validation)
+        figure = cards.draw_card(card, 'test', '2026-12-01', {})
+        text = {obj.get_text() for obj in figure.texts}
+        self.assertIn(cards.MAP_GAP_LEGEND, text)
+        self.assertIn('20,00 pp', text)
+        self.assertAlmostEqual(cards.map_gap(card.peak), 20)
+        self.assertIsNone(cards.map_gap({}))
+        tables = [table for ax in figure.axes for table in ax.tables]
+        self.assertEqual(len(tables), 2)
+        for table, fp in zip(tables, ('7', '0')):
+            self.assertEqual(table[0,0].get_text().get_text(), 'Predição / referência')
+            self.assertEqual([table[index].get_text().get_text() for index in [(1,1),(1,2),(2,1),(2,2)]],
+                             ['1', fp, '1', '—'])
+        self.assertEqual(card.peak, original_metrics)
+        self.assertEqual(card.validation, original_validation)
+        figure.clear()
+
+    def test_review_zip_preserves_pdfs_and_skips_single_card_generation(self):
+        base = self.root / 'runs/model_cards_v01'
+        complete = base / '20260101_batch'
+        pilot = base / '20260102_pilot'
+        for generation, count in ((complete, 30), (pilot, 1)):
+            for extension in ('png', 'pdf'):
+                (generation / 'generic' / extension).mkdir(parents=True)
+            for i in range(count):
+                file = f'generic_model_{i}'
+                Image.new('RGB', (4,4)).save(generation / 'generic/png' / f'{file}.png')
+                (generation / 'generic/pdf' / f'{file}.pdf').write_bytes(b'%PDF-original-'+bytes([i]))
+            for filename in ('Apendice_A_Generic.pdf', 'model_cards_summary.csv', 'coverage.csv',
+                             'original_confusion_matrices.csv', 'generation_config.json'):
+                (generation / filename).write_bytes(filename.encode())
+        export = self.root / 'export'
+        export.mkdir()
+        with redirect_stdout(io.StringIO()):
+            review.export_group(review.CARD_GROUP, 'model_cards_v01', 1, root=self.root, output=export)
+        with ZipFile(export / f'{review.CARD_GROUP}.zip') as archive:
+            names = archive.namelist()
+            self.assertEqual(sum(name.endswith('.jpg') for name in names), 30)
+            self.assertEqual(sum(name.endswith('.pdf') for name in names), 31)
+            self.assertFalse(any(pilot.name in name for name in names))
+            self.assertIn('manifest_exportacao.csv', names)
+            self.assertIn(f'{complete.name}/original_confusion_matrices.csv', names)
+            for name in (name for name in names if name.endswith('.pdf')):
+                self.assertEqual(archive.getinfo(name).compress_type, ZIP_STORED)
+                self.assertEqual(archive.read(name), (base / name).read_bytes())
 
     def make_run(self, card):
         path = card.path

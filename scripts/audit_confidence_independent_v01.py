@@ -27,6 +27,13 @@ CONFS = (0.001, 0.10, 0.25, 0.50, 0.75)
 SIZE_NAMES = ('<=8', '8-16', '16-32', '>32')
 
 
+def cpu_validation_kwargs():
+    """Argumentos de inferência compartilhados pelos testes e pela validação complementar."""
+    return dict(imgsz=960, batch=2, device='cpu', workers=0, conf=.001, iou=.7, max_det=300,
+                rect=False, quantize=32, augment=False, single_cls=False, agnostic_nms=False,
+                save_json=False, save_txt=False, verbose=False)
+
+
 def require(ok, message):
     if not ok:
         raise RuntimeError(message)
@@ -281,10 +288,8 @@ def audit_one(args,ev,job,run,test,files,provenance,prior,optimal,target,YOLO,Va
         model=YOLO(str(weights))
         require(len(model.names)==1,'Expected Generic checkpoint')
         # Same explicit inference parameters as validation audit; rect=False may differ from old independent evaluator.
-        metrics=model.val(validator=Capture,data=str(yaml),split='test',imgsz=960,batch=2,device='cpu',workers=0,
-                          conf=.001,iou=.7,max_det=300,rect=False,quantize=32,augment=False,single_cls=False,
-                          agnostic_nms=False,plots=not args.no_plots,save_json=False,save_txt=False,verbose=False,
-                          project=str(target),name='baseline',exist_ok=True)
+        metrics=model.val(validator=Capture,data=str(yaml),split='test',plots=not args.no_plots,
+                          project=str(target),name='baseline',exist_ok=True,**cpu_validation_kwargs())
         ap50=float(metrics.box.map50); ap=float(metrics.box.map)
         require(math.isfinite(ap50) and math.isfinite(ap),'Nonfinite baseline AP')
         del model,metrics; gc.collect()

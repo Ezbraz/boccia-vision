@@ -32,6 +32,12 @@ CURVES = {'BoxP_curve.png': 'Precision × Confidence', 'BoxR_curve.png': 'Recall
           'BoxF1_curve.png': 'F1 × Confidence', 'BoxPR_curve.png': 'Precision × Recall'}
 MATCHING = 'ultralytics_8_4_216_confidence_greedy_v1'
 APPENDICES = {'generic': 'Apendice_A_Generic.pdf', 'color': 'Apendice_B_Color.pdf'}
+MATRIX_TRANSCRIPTIONS = ROOT / 'experiments/v01/generic_original_confusion_matrices.csv'
+MATRIX_ORIENTATION = 'predicted_rows_reference_columns'
+MAP_GAP_LEGEND = (
+    'Δ mAP = mAP50 − mAP50–95. Diferença em pontos percentuais entre o desempenho no IoU de 0,50\n'
+    'e o desempenho médio sob limiares de IoU progressivamente mais rigorosos.'
+)
 
 
 @lru_cache(maxsize=None)
@@ -157,6 +163,7 @@ class Card:
     validation: dict = field(default_factory=dict)
     tests: dict = field(default_factory=dict)
     assets: dict = field(default_factory=dict)
+    original_matrix: dict = field(default_factory=dict)
     files: set = field(default_factory=set)
     missing: list = field(default_factory=list)
     conflicts: list = field(default_factory=list)
@@ -274,9 +281,45 @@ def load_training(card, *, allow_epoch_gaps=False, include_assets=True):
         if asset.is_file():
             card.assets[name] = asset
             card.files.add(asset)
-        else:
+        elif name != 'confusion_matrix.png' or card.mode != 'generic':
             card.missing.append(name)
-    card.notes.append('Matriz original: imagem sem contagens numéricas e limiares verificáveis nos artefatos v01.')
+
+
+def read_absolute_matrix(path):
+    rows = read_csv(path)
+    check(len(rows) == 2 and all(set(row) == {'predicted_true', 'ball', 'background'} for row in rows),
+          'Use a matriz absoluta com colunas predicted_true, ball, background')
+    check([row['predicted_true'] for row in rows] == ['ball', 'background'],
+          'Orientação inválida na matriz original: linhas preditas devem ser ball, background')
+    check(rows[1]['background'] in ('', '—', '0'), 'Célula fundo/fundo inválida')
+    return dict(tp=count(rows[0]['ball']), fp=count(rows[0]['background']), fn=count(rows[1]['ball']))
+
+
+def load_original_matrix(card, transcription_path, transcriptions):
+    image = card.assets.get('confusion_matrix.png')
+    numeric = card.path / 'confusion_matrix.csv'
+    card.notes.append('Matriz original: confiança e IoU de pareamento indisponíveis.')
+    if numeric.is_file():
+        counts = card.load(numeric, read_absolute_matrix)
+        method, source = 'numeric_absolute_csv', numeric
+    else:
+        row = transcriptions.get((card.name,))
+        if not row or row.get('status') != 'verified' or image is None:
+            card.missing.append('Matriz original: contagens sem conferência verificável')
+            return
+        card.files.add(transcription_path)
+        check((ROOT / row['image_path']).resolve() == image.resolve(), 'Imagem registrada não pertence ao modelo')
+        same(sha(image), fingerprint(row['image_sha256']), 'SHA-256 da imagem da matriz original')
+        same(row['orientation'], MATRIX_ORIENTATION, 'Orientação da matriz original')
+        same(row['verification'], 'visual_png_absolute', 'Conferência da transcrição')
+        counts = {key: count(row[key]) for key in ('tp', 'fp', 'fn')}
+        method, source = row['verification'], transcription_path
+    if 'val' in card.counts:
+        same(counts['tp'] + counts['fn'], card.counts['val'][1], 'Instâncias GT da matriz original')
+    card.original_matrix = dict(run=card.name, image_path=str(image or ''),
+                                image_sha256=sha(image) if image else '', **counts,
+                                status='verified', orientation=MATRIX_ORIENTATION, verification=method,
+                                source=str(source), source_sha256=sha(source))
 
 
 def choose_row(candidates, fields):
@@ -461,6 +504,9 @@ def scan_cards(args, *, allow_epoch_gaps=False, validation_csv=None, include_ass
     ]
     validation_paths = list(dict.fromkeys(validation_paths))
     try:
+        transcription = getattr(args, 'matrix_transcriptions', MATRIX_TRANSCRIPTIONS)
+        matrices = (indexed_csv(transcription, ('run',)) if include_assets
+                    and any(c.mode == 'generic' for c in cards) and transcription.is_file() else {})
         manifest = read_csv(args.manifest) if args.manifest.is_file() else None
         validation_indexes = [(p, indexed_csv(p, ('run',), kinds=VAL_KINDS))
                               for p in validation_paths if p.is_file()]
@@ -494,6 +540,8 @@ def scan_cards(args, *, allow_epoch_gaps=False, validation_csv=None, include_ass
                     if split not in card.counts:
                         card.missing.append(f'Manifesto: {split}')
             load_training(card, allow_epoch_gaps=allow_epoch_gaps, include_assets=include_assets)
+            if include_assets and card.mode == 'generic':
+                load_original_matrix(card, transcription, matrices)
         except FileNotFoundError as exc:
             card.missing.append(f'Artefato de treinamento: {exc.filename}')
         except DATA_ERRORS as exc:
@@ -539,6 +587,32 @@ def pct(value):
     return '—' if value is None or value == '' else f'{float(value):.2%}'.replace('.', ',')
 
 
+def map_gap(peak):
+    first, second = (peak.get(key) for key in AP)
+    return None if first is None or second is None else (first-second)*100
+
+
+def confusion_table(fig, center, data, border):
+    ax = fig.add_axes([center-.185, .304, .37, .065])
+    ax.set_axis_off()
+    table = ax.table(cellText=[['Bola', data.get('tp', '—'), data.get('fp', '—')],
+                               ['Fundo', data.get('fn', '—'), '—']],
+                     colLabels=['Predição / referência', 'Bola', 'Fundo'], colWidths=[.50, .25, .25],
+                     cellLoc='center', bbox=[0, 0, 1, 1])
+    table.auto_set_font_size(False)
+    table.set_fontsize(7)
+    for (row, column), cell in table.get_celld().items():
+        cell.set_edgecolor(border)
+        cell.set_linewidth(.6)
+        if row == 0 or column == 0:
+            cell.set_facecolor('#F1F5F9')
+    return table
+
+
+def confusion_counts(data):
+    return '   ·   '.join(f'{key.upper()} {data.get(key, "—")}' for key in ('tp', 'fp', 'fn'))
+
+
 def shown(value):
     return '—' if value is None else str(value)
 
@@ -561,7 +635,7 @@ def plot_history(fig, card, accent, loss_limits):
     width = .885 / len(groups)
     epochs = [row['epoch'] for row in card.history]
     for i, (series, label) in enumerate(groups):
-        ax = fig.add_axes([.064 + i * width, .604, width - .045, .073])
+        ax = fig.add_axes([.064 + i * width, .590, width - .045, .063])
         for (key, title), color in zip(series, (accent, '#334155')):
             values = [row.get(key) for row in card.history]
             if any(value is not None for value in values):
@@ -645,7 +719,8 @@ def draw_card(card, generation_id, date, loss_limits):
     section(.779, 'C  Indicadores de desempenho')
     names = ('Precision', 'Recall', 'mAP50', 'mAP50–95', 'Δ mAP', 'F1 suavizado', 'Conf. do pico')
     metrics = [card.peak.get(key) for key in TRAIN_METRICS]
-    gap = '—' if None in metrics[2:] else f'{(metrics[2] - metrics[3]) * 100:.2f} pp'.replace('.', ',')
+    difference = map_gap(card.peak)
+    gap = '—' if difference is None else f'{difference:.2f} pp'.replace('.', ',')
     values = [*(pct(v) for v in metrics), gap, pct(card.validation.get('f1_curve_peak')),
               pct(card.validation.get('peak_confidence'))]
     for i, (title, value) in enumerate(zip(names, values)):
@@ -655,45 +730,41 @@ def draw_card(card, generation_id, date, loss_limits):
     label(.05, .723, 'Precision, Recall e mAP na melhor época. F1 suavizado e confiança vêm da auditoria de validação.',
           7, color=muted)
 
-    section(.703, 'D  Evolução do treinamento')
+    label(.05, .704, MAP_GAP_LEGEND, 7, color=muted)
+    section(.676, 'D  Evolução do treinamento')
     plot_history(fig, card, accent, loss_limits)
-    label(.95, .584, 'Épocas registradas · linha tracejada na melhor mAP50–95', 6.5, color=muted, align='right')
+    label(.95, .569, 'Épocas registradas · linha tracejada na melhor mAP50–95', 6.5, color=muted, align='right')
 
-    section(.562, 'E  Curvas de desempenho')
+    section(.548, 'E  Curvas de desempenho')
     for i, (filename, title) in enumerate(CURVES.items()):
         x = .05 + i * .226
-        label(x + .107, .542, title, 6.8, bold=True, align='center')
-        show_image(fig, card.assets.get(filename), [x, .423, .214, .109])
+        label(x + .107, .528, title, 6.8, bold=True, align='center')
+        show_image(fig, card.assets.get(filename), [x, .421, .214, .098])
 
     section(.402, 'F  Matrizes de confusão absolutas')
     label(.265, .382, 'Original do treinamento', 8, bold=True, align='center')
     label(.735, .382, 'Operacional · validação', 8, bold=True, align='center')
-    show_image(fig, card.assets.get('confusion_matrix.png'), [.085, .272, .36, .103])
-    label(.265, .263, 'Confiança, IoU e métricas derivadas indisponíveis', 6.7, color=muted, align='center')
+    original = card.original_matrix
+    if card.mode == 'generic':
+        confusion_table(fig, .265, original, border)
+        label(.265, .291, confusion_counts(original), 7, align='center')
+        label(.265, .275, 'Confiança e IoU originais não verificáveis', 7, color=muted, align='center')
+        if not original:
+            label(.265, .260, 'Contagens originais pendentes de conferência', 6.7, color=muted, align='center')
+    else:
+        show_image(fig, card.assets.get('confusion_matrix.png'), [.085, .272, .36, .103])
+        label(.265, .263, 'Confiança, IoU e métricas derivadas indisponíveis', 6.7, color=muted, align='center')
     operational = card.validation
+    confusion_table(fig, .735, operational, border)
+    label(.735, .291, confusion_counts(operational), 7, align='center')
     if operational:
-        ax = fig.add_axes([.55, .301, .37, .065])
-        ax.set_axis_off()
-        table = ax.table(cellText=[['Bola', operational['tp'], operational['fp']],
-                                   ['Fundo', operational['fn'], '—']],
-                         colLabels=['Predição / referência', 'Bola', 'Fundo'], colWidths=[.50, .25, .25],
-                         cellLoc='center', bbox=[0, 0, 1, 1])
-        table.auto_set_font_size(False)
-        table.set_fontsize(7)
-        for (r, c), cell in table.get_celld().items():
-            cell.set_edgecolor(border)
-            cell.set_linewidth(.6)
-            if r == 0 or c == 0:
-                cell.set_facecolor('#F1F5F9')
         confidence, iou = (pct(operational[k]) for k in ('confidence', 'match_iou'))
-        tp, fp, fn = (operational[k] for k in ('tp', 'fp', 'fn'))
         precision, recall, f1 = (pct(operational[k]) for k in OPERATING)
-        label(.735, .291, f'Conf. {confidence}   ·   IoU {iou}   ·   TP {tp} / FP {fp} / FN {fn}',
-              7, align='center')
-        label(.735, .275, f'Precision {precision}   ·   Recall {recall}   ·   F1 {f1}',
+        label(.735, .275, f'Conf. {confidence}   ·   IoU {iou}', 7, align='center')
+        label(.735, .260, f'Precision {precision}   ·   Recall {recall}   ·   F1 {f1}',
               7, align='center')
     else:
-        label(.735, .324, 'Auditoria de validação indisponível', 8, color=muted, align='center')
+        label(.735, .275, 'Auditoria de validação indisponível', 7, color=muted, align='center')
 
     section(.240, 'G  Resultados dos testes')
     columns = (.05, .31, .44, .555, .66, .79, .94)
@@ -734,6 +805,7 @@ def parser():
         ('validation-audit-dir', 'runs/confidence_audit_v01'),
         ('independent-audit-dir', 'runs/confidence_audit_independent_v01_greedy'),
         ('test-summary', 'runs/evaluation_cpu_v01/summary_tests_cpu.csv'),
+        ('matrix-transcriptions', 'experiments/v01/generic_original_confusion_matrices.csv'),
         ('output', 'runs/model_cards_v01'),
     ):
         cli.add_argument(f'--{name}', type=Path, default=ROOT / default)
@@ -779,7 +851,7 @@ def print_plan(target, cards, chosen):
     for mode in MODES:
         if any(c.mode == mode for c in chosen):
             print(f'  Saída: {target / APPENDICES[mode]}')
-    for filename in ('model_cards_summary.csv', 'coverage.csv', 'errors.json', 'generation_config.json'):
+    for filename in ('model_cards_summary.csv', 'original_confusion_matrices.csv', 'coverage.csv', 'errors.json', 'generation_config.json'):
         print(f'  Saída: {target / filename}')
     print(f'{len(chosen)} ficha(s) prevista(s) de {len(cards)} seleção(ões).')
 
@@ -797,6 +869,7 @@ def summary_row(card, target, date):
         **{f'peak_{field}': card.peak.get(key) for field, key in
            zip(('precision', 'recall', 'map50', 'map50_95'), TRAIN_METRICS)},
         validation_confidence=card.validation.get('optimal_conf'),
+        delta_map_pp=map_gap(card.peak),
         f1_smoothed_peak=card.validation.get('f1_curve_peak'),
         f1_smoothed_peak_confidence=card.validation.get('peak_confidence'),
         **{f'{test}_{key}': card.tests.get(test, {}).get(key) for test in TESTS for key in TEST_METRICS},
@@ -854,9 +927,14 @@ def generate(target, args, cards, chosen, timestamp):
     summaries = [summary_row(card, target, date) for card in rendered]
     columns = list(summaries[0]) if summaries else list(summary_row(cards[0], target, date))
     out_csv(target / 'model_cards_summary.csv', summaries, columns)
+    matrices = [card.original_matrix for card in rendered if card.original_matrix]
+    out_csv(target / 'original_confusion_matrices.csv', matrices,
+            ['run', 'image_path', 'image_sha256', 'tp', 'fp', 'fn', 'status', 'orientation', 'verification',
+             'source', 'source_sha256'])
     coverage = [
         dict(run=c.name, mode=c.mode, source=c.source, augmentation=c.augmentation, seed=c.seed,
              status=c.status, generated=c in rendered, validation=bool(c.validation),
+             original_matrix_verified=bool(c.original_matrix),
              **{test: test in c.tests for test in TESTS},
              missing=' | '.join(c.missing), conflicts=' | '.join(c.conflicts), notes=' | '.join(c.notes))
         for c in cards
@@ -881,7 +959,8 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if args.dpi < 1:
         cli.error('--dpi deve ser positivo')
-    for field_name in ('runs_dir', 'manifest', 'validation_audit_dir', 'independent_audit_dir', 'test_summary', 'output'):
+    for field_name in ('runs_dir', 'manifest', 'validation_audit_dir', 'independent_audit_dir', 'test_summary',
+                       'matrix_transcriptions', 'output'):
         setattr(args, field_name, getattr(args, field_name).resolve())
     sha.cache_clear()
     cards = scan_cards(args)

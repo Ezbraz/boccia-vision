@@ -14,6 +14,35 @@ from scripts import generate_dataset_analysis_v01 as analysis
 
 
 class DatasetAnalysisTests(unittest.TestCase):
+    def test_spatial_normalizations_and_subsample_summary(self):
+        first = np.array([[0., 2.], [.5, 0.]])
+        second = np.array([[0., .25], [4., np.nan]])
+        scale = analysis.spatial_lognorm({'a': first, 'b': second})
+        self.assertEqual((scale.vmin, scale.vmax), (.25, 4))
+        self.assertTrue(np.ma.getmaskarray(scale(first))[0,0])
+        self.assertAlmostEqual(analysis.positive_image_percent(first, 2.5).sum(), 100)
+        self.assertTrue(np.isnan(analysis.positive_image_percent(first, 0)).all())
+        summary = analysis.summarize_subsamples([
+            dict(dataset='val', n=20, seed=seed, entropy=seed/100, occupied_pct=2)
+            for seed in range(42,52)
+        ]).iloc[0]
+        self.assertEqual(summary.repetitions, 10)
+        self.assertAlmostEqual(summary.entropy_mean, .465)
+        self.assertAlmostEqual(summary.entropy_sd, np.std(np.arange(42,52)/100, ddof=1))
+        self.assertEqual(analysis.pt_number(12.45), '12,45')
+
+    def test_mosaic_layout_and_crop_coordinates(self):
+        filename = 'synthetic_very_long_original_image_name_1234.jpg'
+        caption = analysis.abbreviated_filename(filename)
+        self.assertLessEqual(len(caption), 28)
+        self.assertTrue(caption.endswith('1234.jpg'))
+        self.assertEqual(analysis.abbreviated_filename('🇵🇹 exemplo.jpg'), 'PT exemplo.jpg')
+        fig, axes = analysis.mosaic_panel(5)
+        self.assertEqual(len(axes), 5)
+        self.assertEqual(tuple(axes[-1].get_subplotspec().colspan), tuple(range(6,12)))
+        analysis.plt.close(fig)
+        self.assertEqual(analysis.crop_bounds(.01,.99,.01,.02,100,100), (0,67,33,100))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

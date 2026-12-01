@@ -50,6 +50,7 @@ class AnalysisTests(unittest.TestCase):
         field = analysis.CURVE_COLUMNS['map50_95']
         cards[1].history[1]['epoch'] = 3
         cards[1].history.append({'epoch': 4, field: .2})
+        cards[1].epochs = 4
         aligned = analysis.epoch_frame(cards, field, percent=True)
         self.assertEqual(list(analysis.common_interval(aligned).index), [1])
         self.assertTrue(np.isnan(aligned.loc[2, cards[1].name]))
@@ -59,7 +60,37 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(temporal.loc[4, 'mean'], 20)
         self.assertTrue(np.isnan(temporal.loc[4, 'sd']))
         self.assertEqual(temporal.loc[4, 'seeds'], '123')
-        self.assertEqual(temporal.loc[4, 'status'], 'Preliminar')
+        self.assertEqual(temporal.loc[2, 'status'], 'Preliminar')
+        self.assertEqual(temporal.loc[4, 'status'], 'Cobertura variável')
+
+    def test_coverage_bands_align_and_keep_numbers_off_the_curves(self):
+        cards = self.sample_cards(Path('.'))
+        field = analysis.CURVE_COLUMNS['map50_95']
+        cards[1].history.append({'epoch': 3, field: .6})
+        cards[1].epochs = 3
+        parser = analysis.parser()
+        args = analysis.select(parser.parse_args(['--seeds', '42', '123', '--sources', 'real',
+                                                   '--augmentation', 'off']), parser)
+        aligned = analysis.epoch_frame(cards, field, percent=True)
+        summary = analysis.temporal_summary(aligned, cards)
+        fig = analysis.learning_plot(aligned, summary, cards, 'map50_95', 'estendido', args)
+        line, band = fig.axes
+        self.assertEqual(line.get_xlim(), band.get_xlim())
+        self.assertEqual(tuple(line.get_xlim()), (.5, 3.5))
+        self.assertEqual([text.get_text() for text in band.texts], ['2', '1'])
+        self.assertFalse(line.texts)
+        self.assertEqual(summary.status.tolist(), ['Completa', 'Completa', 'Cobertura variável'])
+        analysis.plt.close(fig)
+        missing = aligned.copy()
+        missing.loc[:, cards[0].name] = np.nan
+        self.assertTrue(analysis.temporal_summary(missing, cards).status.eq('Preliminar').all())
+
+    def test_heatmap_labels_use_comma_and_show_full_sample_size(self):
+        grid = pd.DataFrame({'mean': [12.5], 'sd': [1.25], 'n': [5], 'seeds': [analysis.SEEDS]})
+        chart, _, _ = analysis.matrix_plot(grid, [('real', 'on')], ['validation'], 'map50_95', '02.3.2', 15, 5)
+        self.assertEqual(chart.axes[0].texts[0].get_text(), '12,50 ± 1,25\nn=5')
+        self.assertAlmostEqual(chart.get_figwidth()/chart.get_figheight(), 16/9)
+        analysis.plt.close(chart)
 
     def test_legacy_and_conflicts_block_the_analysis_even_if_partial(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as stdout:

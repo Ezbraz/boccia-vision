@@ -19,6 +19,7 @@ import tempfile
 import time
 
 VERSION = '8.4.216'
+MATCHING_ALGORITHM = 'ultralytics_8_4_216_confidence_greedy_v1'
 SEEDS = (42, 123, 2026, 13, 18)
 SOURCES = ('real', 'synthetic', 'hybrid')
 TESTS = ('test_real', 'test_p1p2', 'test_synthetic', 'test_blue')
@@ -95,25 +96,27 @@ def load_test_summary(path):
     return out
 
 
-def match_boxes(g, p, np, iou_threshold=.5):
-    """IoU descending, unique prediction, then unique GT (native CM convention).
-    Strict IoU > threshold, as in the validator's confusion matrix.
-    Coordinates in the validator input space. Return (gt index, pred index, IoU).
-    """
-    if not len(g) or not len(p):
-        return np.empty((0,3),dtype=float)
-    inter=np.maximum(0, np.minimum(g[:,None,2:],p[None,:,2:])-np.maximum(g[:,None,:2],p[None,:,:2])).prod(2)
-    ga=np.maximum(0,g[:,2:]-g[:,:2]).prod(1)
-    pa=np.maximum(0,p[:,2:]-p[:,:2]).prod(1)
-    iou=inter/(ga[:,None]+pa[None,:]-inter+1e-7)
-    gi,pi=np.where(iou>iou_threshold)
-    a=np.column_stack((gi,pi,iou[gi,pi]))
-    if len(a)>1:
-        a=a[a[:,2].argsort()[::-1]]
-        a=a[np.unique(a[:,1],return_index=True)[1]]
-        a=a[a[:,2].argsort()[::-1]]
-        a=a[np.unique(a[:,0],return_index=True)[1]]
-    return a
+def match_boxes(gt_boxes, pred_boxes, confidences, conf, np):
+    """Return (GT index, original prediction index, IoU) in GT order."""
+    from ultralytics.utils.metrics import box_iou
+
+    keep = confidences > conf
+    original_indices = np.flatnonzero(keep.cpu().numpy())
+    if not len(gt_boxes) or not len(original_indices):
+        return []
+
+    iou = box_iou(gt_boxes, pred_boxes[keep]).cpu().numpy()
+    candidates = np.flatnonzero((iou > .5).any(axis=0))
+    filtered_conf = confidences[keep].cpu().numpy()
+    order = np.argsort(-filtered_conf[candidates], kind='stable')
+    pairs = []
+    for det_idx in candidates[order]:
+        gt_idx = int(iou[:, det_idx].argmax())
+        overlap = float(iou[gt_idx, det_idx])
+        if overlap > .5:
+            pairs.append((gt_idx, int(original_indices[det_idx]), overlap))
+            iou[gt_idx] = 0
+    return sorted(pairs)
 
 
 def size_bin(d):
@@ -140,21 +143,20 @@ def aggregate(samples, conf, key, cm_cls, np, out, plots):
         delta=cm.matrix-before
         tp,fp,fn=map(int,(delta[0,0],delta[0,1],delta[1,0]))
         confs=pred['conf'].numpy().reshape(-1)
-        idx=np.flatnonzero(confs>conf)
+        retained=int((pred['conf']>conf).sum().item())
         g=gt['bboxes'].numpy().reshape(-1,4)
         p=pred['bboxes'].numpy().reshape(-1,4)
         require(len(gt['cls'])==len(g) and len(pred['cls'])==len(p), f'Unexpected tensor shapes: {fname}')
-        pairs=match_boxes(g,p[idx],np)
+        pairs=match_boxes(gt['bboxes'],pred['bboxes'],pred['conf'],conf,np)
         # Fail rather than silently mixing inconsistent spatial and count metrics.
-        require((len(pairs),len(idx)-len(pairs),len(g)-len(pairs))==(tp,fp,fn),
+        require((len(pairs),retained-len(pairs),len(g)-len(pairs))==(tp,fp,fn),
                 f'Native/custom matching disagreement: {fname}, conf={conf}. '
-                f'Native={(tp,fp,fn)}, custom={(len(pairs),len(idx)-len(pairs),len(g)-len(pairs))}')
+                f'Native={(tp,fp,fn)}, custom={(len(pairs),retained-len(pairs),len(g)-len(pairs))}')
         require(tp+fn==len(g),f'GT accounting mismatch: {fname}')
         d=np.sqrt(np.maximum(0,g[:,2]-g[:,0])*np.maximum(0,g[:,3]-g[:,1]))
         for z in d:
             sizes[size_bin(float(z))]['gt']+=1
         for gi,pi,iou in pairs:
-            gi=int(gi); pi=int(idx[int(pi)])
             sizes[size_bin(float(d[gi]))]['tp']+=1
             gb=g_orig[gi]; pb=p_orig[pi]
             gc=(gb[:2]+gb[2:])/2; pc=(pb[:2]+pb[2:])/2
@@ -190,7 +192,7 @@ def parser():
     p.add_argument('--root',type=Path,default=Path(__file__).resolve().parent.parent)
     p.add_argument('--validation-csv',type=Path,nargs='+',required=True,help='CSV(s) da auditoria val; caminhos relativos à raiz ou absolutos')
     p.add_argument('--test-summary',type=Path,default=Path('runs/evaluation_cpu_v01/summary_tests_cpu.csv'))
-    p.add_argument('--output',type=Path,default=Path('runs/confidence_audit_independent_v01'))
+    p.add_argument('--output',type=Path,default=Path('runs/confidence_audit_independent_v01_confidence_greedy'))
     p.add_argument('--seeds',type=int,nargs='+',choices=SEEDS,default=list(SEEDS))
     p.add_argument('--sources',nargs='+',choices=SOURCES,default=list(SOURCES))
     p.add_argument('--augmentation',choices=('off','on','both'),default='both')
@@ -198,12 +200,55 @@ def parser():
     p.add_argument('--device',choices=('cpu',),default='cpu')
     p.add_argument('--threads',type=int,default=2)
     p.add_argument('--no-plots',action='store_true')
+    p.add_argument('--export-predictions-reference', type=Path,
+                   help='Exporta caixas operacionais em uma nova saída, após conferir uma auditoria corrigida existente.')
     p.add_argument('--run',action='store_true')
     return p
 
 
 MATCH_FIELDS=['run','source','augmentation','seed','test','confidence','threshold_type','image','gt_index','pred_index','pred_conf','iou','gt_center_x','gt_center_y','pred_center_x','pred_center_y','center_error_px','center_error_norm','gt_size_input_px','gt_size_original_px','size_bin']
 OUTPUTS=('summary_confidence.csv','summary_localization.csv','summary_by_size.csv','per_image.csv','matched_detections.csv')
+PREDICTION_FIELDS = ('image', 'pred_index', 'class_id', 'pred_conf', 'status', 'gt_index', 'iou', 'x1', 'y1', 'x2', 'y2')
+
+
+def prediction_rows(samples, confidence, matched):
+    pairs = {(row['image'], row['pred_index']): row for row in matched}
+    for image, pred, _, original, _ in samples:
+        for idx in (pred['conf'] > confidence).nonzero().flatten().tolist():
+            row = pairs.get((image, idx))
+            yield dict(image=image, pred_index=idx, class_id=int(pred['cls'][idx]), pred_conf=float(pred['conf'][idx]),
+                       status='TP' if row else 'FP', gt_index=row['gt_index'] if row else None,
+                       iou=row['iou'] if row else None,
+                       **dict(zip(('x1','y1','x2','y2'), map(float, original[idx]))))
+
+
+def check_prediction_reference(details, matched, reference, provenance, ev):
+    metadata = ev.read_json(reference/'completed.json')['provenance']
+    for field in ('run','test','weights_sha256','manifest_sha256','test_sha256','validation_fingerprint',
+                  'validation_optimal_conf','validation_device','torch','ultralytics','threads','protocol','matching_algorithm'):
+        require(metadata[field] == provenance[field], f'Reference prediction provenance mismatch: {field}')
+
+    def indexed(rows, extras):
+        out = {}
+        for row in rows:
+            key = (row['image'], row['threshold_type'], float(row['confidence']), *(int(row[k]) for k in extras))
+            require(key not in out, f'Duplicate prediction reference row: {key}')
+            out[key] = row
+        return out
+
+    reference_images = reference/'per_image.csv'
+    reference_pairs = reference/'matched_detections.csv'
+    old, new = (indexed(rows, ()) for rows in (read_csv(reference_images), details))
+    require(old.keys() == new.keys(), 'Reference per-image coverage changed')
+    require(all(all(int(old[key][field]) == int(new[key][field]) for field in ('tp','fp','fn'))
+                for key in old), 'Reference per-image counts changed')
+    old, new = (indexed(rows, ('gt_index','pred_index')) for rows in (read_csv(reference_pairs), matched))
+    require(old.keys() == new.keys(), 'Reference pair identities changed')
+    for key in old:
+        for field in ('iou','pred_conf','pred_center_x','pred_center_y'):
+            require(math.isclose(float(old[key][field]), float(new[key][field]), rel_tol=0, abs_tol=1e-6),
+                    f'Reference pair changed: {key}/{field}')
+    return {name: ev.sha(reference/name) for name in ('completed.json','per_image.csv','matched_detections.csv')}
 
 
 def audit_one(args,ev,job,run,test,files,provenance,prior,optimal,target,YOLO,Validator,CM,ops,np):
@@ -258,7 +303,7 @@ def audit_one(args,ev,job,run,test,files,provenance,prior,optimal,target,YOLO,Va
         su.update(dict(weights_sha256=provenance['weights_sha256'],manifest_sha256=provenance['manifest_sha256'],
                        test_sha256=provenance['test_sha256'],validation_fingerprint=provenance['validation_fingerprint'],
                        validation_optimal_conf=optimal,device='cpu',imgsz=960,match_iou=.5,nms_iou=.7,max_det=300,
-                       ultralytics=VERSION,map50_baseline=ap50,map50_95_baseline=ap,
+                       ultralytics=VERSION,matching_algorithm=MATCHING_ALGORITHM,map50_baseline=ap50,map50_95_baseline=ap,
                        prior_map50_95=float(prior['metrics/mAP50-95(B)']),
                        map50_95_difference=ap-float(prior['metrics/mAP50-95(B)'])))
         rows.append(su); locs.append(lo); sizes.extend(si); details.extend(de); matched.extend(ma)
@@ -269,7 +314,15 @@ def audit_one(args,ev,job,run,test,files,provenance,prior,optimal,target,YOLO,Va
         r['recall_change_vs_0001']=None if r['recall_at_conf'] is None else r['recall_at_conf']-baseline['recall_at_conf']
     for fname,data in zip(OUTPUTS,(rows,locs,sizes,details,matched)):
         write_csv(target/fname,data,MATCH_FIELDS if fname=='matched_detections.csv' else None)
-    write_json(target/'completed.json',dict(provenance=provenance,elapsed_seconds=time.monotonic()-start,rows=6))
+    completion = dict(provenance=provenance, elapsed_seconds=time.monotonic()-start, rows=6)
+    if args.export_predictions_reference:
+        reference = (args.root/args.export_predictions_reference)/run.name/test
+        completion['prediction_reference_sha256'] = check_prediction_reference(details, matched, reference, provenance, ev)
+        operating = [row for row in matched if row['threshold_type']=='validation_optimal']
+        predictions = target/'predictions.csv'
+        write_csv(predictions, list(prediction_rows(samples, optimal, operating)), PREDICTION_FIELDS)
+        completion['predictions_sha256'] = ev.sha(predictions)
+    write_json(target/'completed.json',completion)
 
 
 def refresh(out,targets):
@@ -317,9 +370,21 @@ def main():
                     prov=dict(run=run.name,test=test,weights_sha256=wh,manifest_sha256=mh,test_sha256=fp,
                               validation_fingerprint=vr['validation_fingerprint'],validation_optimal_conf=float(vr['optimal_conf']),
                               validation_device=vr['device'],torch=meta['torch'],ultralytics=VERSION,threads=args.threads,
-                              plots=not args.no_plots,protocol='independent_generic_v1',script_sha256=ev.sha(Path(__file__)))
+                              plots=not args.no_plots,protocol='independent_generic_v1',
+                              matching_algorithm=MATCHING_ALGORITHM,script_sha256=ev.sha(Path(__file__)))
                     target=out/run.name/test
                     jobs.append((job,run,test,files,prov,old,float(vr['optimal_conf']),target))
+    if args.export_predictions_reference:
+        require(len(jobs)==1, 'Prediction export requires exactly one run/test')
+        reference_dir = (root/args.export_predictions_reference).resolve()
+        require(not out.exists() and not out.resolve().is_relative_to(reference_dir),
+                'Prediction export requires a new --output outside the reference audit')
+        job, run, test, _, provenance, *_ = jobs[0]
+        reference = reference_dir/run.name/test
+        old = ev.read_json(reference/'completed.json')['provenance']
+        require(all(old.get(k)==provenance[k] for k in provenance if k not in ('plots','script_sha256')),
+                'Prediction reference provenance differs from requested audit')
+        require(all((reference/f).is_file() for f in OUTPUTS),'Incomplete prediction reference audit')
     print(f'{len(jobs)} evaluations; {len(jobs)*6} threshold rows; {sum(len(j[3]) for j in jobs)} image inferences. Output: {out}',flush=True)
     if not args.run:
         print('Dry-run OK: paths, hashes and thresholds verified. No files changed. Add --run.'); return 0
@@ -328,6 +393,13 @@ def main():
     with os.fdopen(fd,'w') as f: f.write(str(os.getpid()))
     errors=[]; targets=[j[-1] for j in jobs]
     try:
+        config_path = out/'audit_config.json'
+        if config_path.exists():
+            require(ev.read_json(config_path).get('matching_algorithm') == MATCHING_ALGORITHM,
+                    f'Existing audit uses a different matching algorithm: {out}; use another --output')
+        else:
+            require(not any(out.glob('*/*/completed.json')) and not any((out/f).exists() for f in OUTPUTS),
+                    f'Existing audit has no matching algorithm provenance: {out}; use another --output')
         os.environ['CUDA_VISIBLE_DEVICES']='-1'
         for var in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS','NUMEXPR_NUM_THREADS'): os.environ[var]=str(args.threads)
         os.environ['YOLO_CONFIG_DIR']=str(out/'_ultralytics_config')
@@ -342,7 +414,9 @@ def main():
         require(not torch.cuda.is_available(),'CUDA visible in CPU-only process')
         torch.set_num_threads(args.threads); torch.set_num_interop_threads(1); cv2.setNumThreads(1)
         require(all(j[4]['torch']==torch.__version__ for j in jobs),'PyTorch version mismatch')
-        write_json(out/'audit_config.json',dict(**vars(args),validation_csv_hashes={str(x):ev.sha(root/x) for x in args.validation_csv},test_summary_sha256=ev.sha(root/args.test_summary)))
+        write_json(config_path,dict(**vars(args),matching_algorithm=MATCHING_ALGORITHM,
+                                    validation_csv_hashes={str(x):ev.sha(root/x) for x in args.validation_csv},
+                                    test_summary_sha256=ev.sha(root/args.test_summary)))
         for i,j in enumerate(jobs,1):
             job,run,test,files,prov,old,opt,target=j
             print(f'[{i}/{len(jobs)}] {run.name}/{test}',flush=True)

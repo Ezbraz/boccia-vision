@@ -1,0 +1,189 @@
+from contextlib import redirect_stdout
+import csv
+import io
+import json
+from pathlib import Path
+import re
+import tempfile
+import unittest
+
+from PIL import Image
+import yaml
+
+from scripts import generate_model_cards as cards
+
+
+def write_csv(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def pages(path):
+    return len(re.findall(rb'/Type\s*/Page\b', path.read_bytes()))
+
+
+class ModelCardsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cli = [
+            '--runs-dir', str(self.root / 'runs'),
+            '--manifest', str(self.root / 'manifest.csv'),
+            '--validation-audit-dir', str(self.root / 'validation'),
+            '--independent-audit-dir', str(self.root / 'independent'),
+            '--test-summary', str(self.root / 'cpu.csv'),
+            '--output', str(self.root / 'output'),
+        ]
+        self.args = cards.parser().parse_args(self.cli + ['--sources', 'hybrid', '--augmentation', 'on', '--seeds', '42'])
+        self.manifest_rows = [
+            dict(role=role, output_name=name, annotations=n, train_hybrid=selected, train_real=selected, train_synthetic=selected)
+            for role, name, n, selected in [
+                ('pool', 'a.jpg', 3, 1), ('pool', 'b.jpg', 100, 0), ('val', 'c.jpg', 2, 0),
+                *((test, f'{i}.jpg', 2, 0) for i, test in enumerate(cards.TESTS)),
+            ]
+        ]
+        write_csv(self.args.manifest, self.manifest_rows)
+        self.card = cards.selected_cards(self.args)[0]
+        self.make_run(self.card)
+
+    def make_run(self, card):
+        path = card.path
+        (path / 'weights').mkdir(parents=True)
+        (path / 'weights/best.pt').write_bytes(card.name.encode())
+        settings = dict(imgsz=640, batch=4, patience=3, optimizer='SGD', lr0=.02, epochs=6)
+        (path / 'job.json').write_text(json.dumps(dict(
+            mode=card.mode, source=card.source, seed=card.seed, augmentation=card.augmentation,
+            manifest_sha256=cards.sha(self.args.manifest), weights='yolo26s.pt', train_args=settings,
+        )), encoding='utf-8')
+        (path / 'args.yaml').write_text(yaml.safe_dump(dict(
+            **settings, name=card.name, seed=card.seed, model='yolo26s.pt', data=f'{card.mode}/{card.source}/data.yaml',
+        )), encoding='utf-8')
+        (path / 'completed.json').write_text('{"epochs_completed":3,"last_epoch":"3"}', encoding='utf-8')
+        write_csv(path / 'results.csv', [
+            {' epoch ': i, 'time': i * 10, 'train/box_loss': 1 / i, 'val/box_loss': 2 / i,
+             **dict(zip(cards.TRAIN_METRICS, metrics))}
+            for i, metrics in enumerate([(.9, .91, .92, .3), (.7, .71, .8, .6), (.5, .51, .7, .6)], 1)
+        ])
+
+    def validation_row(self):
+        return dict(
+            run=self.card.name, source='hybrid', seed=42, augmentation='on', split='val', images=1,
+            gt_instances=2, weights_sha256=cards.sha(self.card.path / 'weights/best.pt'),
+            manifest_sha256=cards.sha(self.args.manifest), validation_fingerprint='b' * 64, imgsz=640,
+            threshold_type='optimal', confidence=.4, optimal_conf=.4, f1_curve_peak=.7,
+            tp=1, fp=0, fn=1, precision_at_conf=1, recall_at_conf=.5, f1_at_conf=2 / 3,
+            match_iou=.5, nms_iou=.7, max_det=300, ultralytics='8.4.216', device='0',
+        )
+
+    def independent_row(self, **updates):
+        return self.validation_row() | dict(
+            test='test_real', threshold_type='validation_optimal', validation_optimal_conf=.4,
+            test_sha256='a' * 64, matching_algorithm=cards.MATCHING,
+            map50_baseline=.8, map50_95_baseline=.65,
+        ) | updates
+
+    def write_validation(self, rows):
+        write_csv(self.args.validation_audit_dir / 'validation_thresholds_generic_v01.csv', rows)
+
+    def write_independent(self, rows):
+        write_csv(self.args.independent_audit_dir / 'summary_confidence.csv', rows)
+
+    def test_normalization_and_same_peak_epoch(self):
+        history = cards.load_history(self.card.path / 'results.csv')
+        self.assertEqual([row['epoch'] for row in history], [1, 2, 3])
+        peak = cards.peak_epoch(history)
+        self.assertEqual(peak['epoch'], 2)
+        self.assertEqual([peak[k] for k in cards.TRAIN_METRICS], [.7, .71, .8, .6])
+        scan = cards.scan_cards(self.args)[0]
+        self.assertEqual(scan.settings['imgsz'], 640)
+        self.assertEqual(scan.total, 30)
+
+    def test_manifest_selection(self):
+        result = cards.dataset_counts(cards.read_csv(self.args.manifest), 'hybrid')
+        self.assertEqual(result['train'], [1, 3])
+        self.assertEqual(result['val'], [1, 2])
+        self.assertEqual(result['test_blue'], [1, 2])
+
+    def test_matches_model_and_selects_validation_optimum(self):
+        row = self.validation_row()
+        self.write_validation([row | {'threshold_type': 'fixed', 'confidence': '.75'}, row,
+                               row | {'run': 'generic_real_aug_off_seed123', 'confidence': '.80'}])
+        self.write_independent([self.independent_row(threshold_type='fixed', map50_baseline=.99),
+                                self.independent_row()])
+        result = cards.scan_cards(self.args)[0]
+        self.assertFalse(result.conflicts)
+        self.assertEqual(result.validation['peak_confidence'], .4)
+        self.assertEqual(result.tests['test_real']['map50_baseline'], '0.8')
+        self.assertTrue(any('Test Blue' in item for item in result.missing))
+
+    def test_rejects_legacy_mismatches_and_duplicates(self):
+        self.write_validation([self.validation_row()])
+        variants = [
+            (self.independent_row(matching_algorithm=''), 'legada'),
+            (self.independent_row(weights_sha256='d' * 64), 'checkpoint'),
+            (self.independent_row(validation_fingerprint='d' * 64), 'fingerprint'),
+            (self.independent_row(confidence=.6), 'limiar'),
+        ]
+        for row, message in variants:
+            with self.subTest(message=message):
+                self.write_independent([row])
+                result = cards.scan_cards(self.args)[0]
+                self.assertTrue(any(message in x for x in result.conflicts), result.conflicts)
+                self.assertNotIn('test_real', result.tests)
+        self.write_independent([self.independent_row()] * 2)
+        self.assertIn('duplicado', cards.scan_cards(self.args)[0].conflicts[0])
+
+    def test_conflicting_validation_batches(self):
+        row = self.validation_row()
+        self.write_validation([row])
+        write_csv(self.args.validation_audit_dir / 'lote' / 'summary_confidence.csv',
+                  [row | {'f1_curve_peak': .9}])
+        result = cards.scan_cards(self.args)[0]
+        self.assertTrue(any('conflitantes' in x for x in result.conflicts))
+
+    def test_completed_independent_job_before_consolidation(self):
+        self.write_validation([self.validation_row()])
+        row = self.independent_row()
+        folder = self.args.independent_audit_dir / self.card.name / 'test_real'
+        write_csv(folder / 'summary_confidence.csv', [row])
+        result = cards.scan_cards(self.args)[0]
+        self.assertNotIn('test_real', result.tests)
+        link = ('run', 'test', 'weights_sha256', 'manifest_sha256', 'test_sha256',
+                'validation_fingerprint', 'validation_optimal_conf', 'matching_algorithm')
+        (folder / 'completed.json').write_text(json.dumps({'provenance': {key: row[key] for key in link}}))
+        result = cards.scan_cards(self.args)[0]
+        self.assertFalse(result.conflicts)
+        self.assertIn('test_real', result.tests)
+
+    def test_partial_cards_pages_and_appendix_order(self):
+        other = cards.Card(self.card.path.with_name('generic_hybrid_aug_on_seed123'), 'generic', 'hybrid', 'on', 123)
+        self.make_run(other)
+        select = ['--sources', 'hybrid', '--augmentation', 'on', '--seeds', '123', '42', '--allow-partial', '--dpi', '90']
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cards.main(self.cli + select + ['--dry-run']), 0)
+            self.assertFalse((self.root / 'output').exists())
+            self.assertEqual(cards.main(self.cli + select), 0)
+        generation, = (self.root / 'output').iterdir()
+        names = [self.card.name, other.name]
+        config = cards.read_json(generation / 'generation_config.json')
+        self.assertEqual(config['order'], names)
+        appendix = generation / cards.APPENDICES['generic']
+        self.assertEqual(pages(appendix), 2)
+        self.assertEqual([r['run'] for r in cards.read_csv(generation / 'model_cards_summary.csv')], names)
+        self.assertEqual([r['status'] for r in cards.read_csv(generation / 'coverage.csv')], ['Preliminar'] * 2)
+        for name in names:
+            pdf = generation / 'generic/pdf' / f'{name}.pdf'
+            self.assertEqual(pages(pdf), 1)
+            size = re.search(rb'/MediaBox \[ 0 0 ([\d.]+) ([\d.]+) \]', pdf.read_bytes())
+            self.assertAlmostEqual(float(size[1]), 210 / 25.4 * 72, places=3)
+            self.assertAlmostEqual(float(size[2]), 297 / 25.4 * 72, places=3)
+            with Image.open(generation / 'generic/png' / f'{name}.png') as image:
+                self.assertAlmostEqual(image.info['dpi'][0], 90, places=1)
+
+
+if __name__ == '__main__':
+    unittest.main()

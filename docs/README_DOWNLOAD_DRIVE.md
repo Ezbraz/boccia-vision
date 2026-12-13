@@ -1,107 +1,60 @@
-# Boccia Vision — Download dos datasets do Google Drive
+# Acesso e organização dos dados — Boccia Vision V01
 
-O script `scripts/download_datasets.py` usa **rclone** para copiar os datasets da pasta `data/` compartilhada no Google Drive para o clone local do repositório. Não altera o Google Drive e não sobrescreve arquivos locais existentes.
+## 1. Obtenção autorizada
 
-## 1. Instalar e configurar o rclone (uma vez por integrante)
+Os datasets e os resultados de execução são armazenados fora do Git. Obtenha da equipe uma cópia dos dados originais V01, dos arquivos de anotação e dos artefatos históricos necessários ao objetivo da reprodução. Confirme as permissões de uso das imagens reais e dos materiais sintéticos antes de compartilhar ou publicar qualquer arquivo.
 
-1. Instale o rclone conforme o guia oficial: https://rclone.org/install/.
-2. No terminal, execute `rclone config`.
-3. Crie um novo remote chamado **`boccia_drive`**, tipo **Google Drive** (`drive`).
-4. Escolha o escopo de **somente leitura** (`drive.readonly`), que permite listar e baixar, mas não permite editar ou excluir arquivos no Drive.
-5. Faça login com uma conta que possua acesso à pasta compartilhada `data/` do Boccia Vision.
-6. Não é necessário inserir o ID da pasta raiz na configuração do remote: o script informa o ID da pasta `data/` para o rclone durante cada operação.
+A transferência pode ser feita pela interface do Google Drive ou por uma ferramenta de cópia autorizada. O antigo script de download não integra mais o repositório. Não utilize os conjuntos do piloto como substitutos dos originais V01. Não inclua credenciais, tokens ou configurações privadas no Git. A estrutura atual do Drive e suas permissões devem ser confirmadas com a equipe; este guia não promete acesso público nem presume um caminho remoto específico.
 
-**Atenção, 2026:** a documentação oficial do rclone informa que o ID de cliente OAuth compartilhado do projeto está sendo descontinuado em 2026. Se a autenticação com o cliente padrão não funcionar, será necessário configurar um **OAuth Client ID próprio** no Google Cloud, seguindo as instruções oficiais: https://rclone.org/drive/#making-your-own-client-id. Nunca adicione o ID secreto do cliente, tokens ou o arquivo de configuração do rclone ao GitHub.
-
-A pasta `data/` já identificada pela equipe tem ID público de referência de pasta:
-
-`12im3QZE-9AKgwfJ4McS32XXAsibe1jyi`
-
-Esse ID não é uma credencial e sozinho não concede acesso a um Drive privado.
-
-## 2. Validar a configuração
-
-Na raiz do projeto, execute:
-
-```bash
-rclone listremotes
-```
-
-O resultado deve incluir `boccia_drive:`. Para verificar que o remote consegue ler a pasta da equipe, execute:
-
-```bash
-rclone lsf boccia_drive: --drive-root-folder-id 12im3QZE-9AKgwfJ4McS32XXAsibe1jyi
-```
-
-Espera-se listar pelo menos as pastas `roboflow/` e `videos/`.
-
-## 3. Baixar os datasets
-
-Na raiz do repositório, execute primeiro a prévia:
-
-```bash
-python scripts/setup_project.py --dry-run
-python scripts/setup_project.py
-python scripts/download_datasets.py --version v1 --dry-run
-```
-
-Depois, faça a cópia:
-
-```bash
-python scripts/download_datasets.py --version v1
-```
-
-Para baixar somente uma fonte:
-
-```bash
-python scripts/download_datasets.py --version v1 --source synthetic
-```
-
-Para baixar `v2` depois que ela existir no Drive:
-
-```bash
-python scripts/download_datasets.py --version v2
-```
-
-Se o remote tiver outro nome, use `--remote NOME`. Se a pasta principal de dados for migrada, use `--drive-folder-id NOVO_ID`.
-
-## 4. Estrutura local gerada
+## 2. Estrutura local requerida
 
 ```text
 data/
   roboflow/
-    youtube/v1/
+    real_v01/
       images/
-      labels/
-      data.yaml
-    local/v1/
+      real_v01_yolo26_labels.zip
+    synthetic_v01/
       images/
-      labels/
-      data.yaml
-    synthetic/v1/
-      images/
-      labels/
-      data.yaml
+      synthetic_v01_yolo26_labels.zip
+  processed/
+    audit_v01/
+    experiment_v01_seed42/
+      split_manifest.csv
+      generic/
+      color/
+runs/
+  experiment_v01/
+  evaluation_cpu_v01/
+  confidence_audit_v01/
+  confidence_audit_independent_v01_greedy/
+  prediction_recovery_v01/
+  validation_cpu_comparison_v01/
 ```
 
-O script normaliza o nome local para `youtube/`, mesmo que a pasta do Drive ainda se chame `Youtube/`.
+Os ZIPs de anotação originais são entradas do preparador e da auditoria. Preserve seus bytes e a estrutura interna `labels/<nome-base>.txt`. Não substitua as imagens originais por versões redimensionadas, recomprimidas ou renomeadas arbitrariamente. Os caminhos originais registrados no manifesto determinam a localização das imagens.
 
-Na checagem anterior do Drive havia **121 imagens YouTube, 120 locais e 121 sintéticas**. O script **não reduz automaticamente** essas contagens para 120: a amostragem e o balanceamento acontecerão na etapa de processamento.
+## 3. Conferência do acervo
 
-## 5. Integridade e segurança
+| Origem | Imagens |
+| --- | ---: |
+| Real | 765 |
+| Sintética | 441 |
+| Total | 1.206 |
 
-- Faz pré-validação no Drive para confirmar `images/`, `labels/` e `data.yaml` em cada origem e versão.
-- Exige correspondência de nomes entre imagens e labels. Anotações vazias são aceitas como potenciais imagens negativas.
-- Copia somente arquivos ausentes (`rclone copy --ignore-existing` / `copyto --ignore-existing`).
-- Executa `rclone check` após a cópia, verificando divergências entre arquivos de origem e destino.
-- Não remove, não substitui e não envia arquivos ao Drive.
-- Se detectar conflito ou arquivo incompleto, interrompe com erro para revisão manual.
-- Verifica a quantidade esperada de imagens e labels após a cópia.
+O manifesto de referência contém 14.583 instâncias anotadas. As contagens são condições necessárias, mas não suficientes para identificar uma cópia correta. Confira os hashes e as anotações segundo a auditoria de integridade. A referência versionada é `experiments/v01/boccia_v01_split_seed42.csv`.
 
-**Importante:** essa etapa valida correspondência e integridade de transporte, mas **não valida visualmente todas as anotações** nem implementa os splits, a conversão de classes ou os datasets híbridos. O `data.yaml` de origem preserva os caminhos fornecidos pelo Roboflow, que podem não apontar para as pastas finais do treinamento; o processador criará novos YAMLs apropriados.
+Na raiz do projeto, com Python disponível:
 
-O script foi testado com um **Drive simulado em ambiente local**, incluindo falhas intencionais, e teve sua sintaxe verificada. A autenticação real do rclone na conta da equipe e a transferência efetiva pelo Google Drive ainda precisam ser verificadas no computador de um integrante.
+```powershell
+Get-FileHash experiments/v01/boccia_v01_split_seed42.csv -Algorithm SHA256
+.\.venv\Scripts\python.exe scripts/audit_v01_integrity.py
+```
 
-## 6. Privacidade
+O hash esperado do manifesto versionado é `bae97a7124b928d527b4d2be450ae88195dcd56d830d431e2aaee41021cd1609`. A auditoria completa também exige dados processados Generic e Color e os registros dos 30 treinamentos Generic. Em uma instalação apenas com os dados brutos, não se espera aprovação integral dessa auditoria. A comparação dos labels com os ZIPs atuais não constitui prova independente dos bytes históricos dos labels.
 
-Recomenda-se definir compartilhamento restrito no Google Drive e conceder acesso somente aos integrantes. Prefira permissão de leitor para quem só precisa baixar datasets. Não registre credenciais ou tokens em arquivos versionados.
+Se for preciso auditar o acervo bruto, use `scripts/audit_boccia_v01.py` (consulte `--help`; a execução grava relatórios). Faça uma nova auditoria em saída separada para preservar a anterior. `fix_cristina_filenames.py` é uma correção histórica específica de nomes escapados pelo rclone, não um passo obrigatório de toda instalação. Execute sua prévia e só aplique a correção caso o problema original seja confirmado.
+
+## 4. Proteção dos dados
+
+Não execute sincronização destrutiva, não sobrescreva `data/processed/` nem `runs/`, não use `git clean -x` e não force a inclusão de dados ou pesos ignorados. Os arquivos versionados de referência e o ZIP de auditoria devem permanecer no repositório. Para preparar e executar o pipeline, consulte o [guia de reprodução](README_PRIMEIRA_EXECUCAO.md).

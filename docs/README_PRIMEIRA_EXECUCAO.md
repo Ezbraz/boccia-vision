@@ -1,258 +1,95 @@
-# Boccia Vision — Guia de primeira execução
+# Guia de reprodução — Boccia Vision V01
 
-Este guia explica **como preparar o ambiente e executar o fluxo disponível na branch `develop`** do projeto Boccia Vision, desde o clone até a primeira inferência com YOLO.
+## 1. Escolha o objetivo
 
-> **Estado do projeto:** o modelo decidido é o **YOLO26s**, e `train_yolo.py` já usa `yolo26s.pt` por padrão. O caminho padrão de `--data` ainda é legado (`data/roboflow/v1/data.yaml`), portanto informe explicitamente o YAML de um dataset onprocessado. A nova integração com Drive e o processador multi-origem ainda não estão implementados; este guia distingue o fluxo legado do fluxo planejado. Homografia, tracking e medição também não estão implementados.
+- **Inspeção do código e testes unitários:** obtenha o repositório e instale as dependências compatíveis.
+- **Reprodução de tabelas, figuras e fichas:** recupere os artefatos históricos e execute os geradores; não é necessário retreinar apenas para gerar representações.
+- **Reexecução experimental:** requer os dados originais, as divisões congeladas, os pesos iniciais, o ambiente histórico e hardware compatível. Use um clone de trabalho separado, preservando o histórico original.
 
-## 0. Pré-requisitos e dados necessários
+As instruções abaixo foram preparadas pela leitura do código. Não são uma certificação de execução em uma máquina nova.
 
-Antes de começar, tenha:
+## 2. Ambiente
 
-- **Git** instalado.
-- **Python 3.11** instalado (versão recomendada para padronizar o ambiente entre colegas).
-- Acesso à internet para instalar dependências e baixar os pesos pré-treinados na primeira execução.
-- **Um dataset YOLO já anotado**, fornecido separadamente pela equipe (veja a etapa 3).
-- Opcional: GPU compatível para acelerar o treinamento. O modelo também pode executar na CPU, mais lentamente.
-
-**Importante:** os diretórios `data/` com imagens/anotações e `runs/` com pesos/resultados locais **não estão versionados no Git**, de acordo com o `.gitignore` atual. **Clonar o GitHub, sozinho, não fornece os dados necessários para treinar ou avaliar um modelo.** Combine com a equipe como receber o dataset, respeitando as permissões de uso das imagens.
-
-## 1. Clonar o repositório e selecionar a branch
-
-Execute no terminal:
-
-```bash
-git clone -b develop https://github.com/Ezbraz/boccia-vision.git
-cd boccia-vision
-```
-
-Para conferir a branch atual:
-
-```bash
-git branch --show-current
-```
-
-O resultado esperado é `develop`.
-
-> **Não execute `organizar_repositorio.py` na primeira instalação.** Esse utilitário foi criado para uma migração histórica de diretórios e não é necessário para começar a usar a estrutura atual.
-
-## 2. Criar o ambiente virtual e instalar as dependências
-
-Crie o ambiente virtual na raiz do projeto:
-
-```bash
-python -m venv .venv
-```
-
-Ative o ambiente conforme seu sistema operacional:
-
-**Windows (PowerShell):**
+Exemplos para Windows/PowerShell, a partir da raiz do projeto. Para um clone novo:
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
+git clone -b develop https://github.com/Ezbraz/boccia-vision.git
+cd boccia-vision
+git rev-parse HEAD
+py -3.12 -m venv .venv
 ```
 
-**Linux/macOS (bash/zsh):**
+O ambiente histórico de treinamento utilizou Python 3.12.10, Ultralytics 8.4.216 e PyTorch 2.15.0+cu132. O treinamento exige GPU CUDA e usa `device=0`, sem AMP. A avaliação independente final usa CPU. A disponibilidade de builds de PyTorch e as dependências CUDA devem ser verificadas para o sistema utilizado. O `requirements.txt` atual não é um lockfile completo; não instale versões novas por conveniência sobre o ambiente histórico.
 
-```bash
-source .venv/bin/activate
+Prefira recuperar o inventário de dependências do ambiente original (`pip freeze`) e as instruções de instalação correspondentes ao build histórico. Em ambiente novo, instale as dependências compatíveis sem alterar o ambiente original. Confira:
+
+```powershell
+.\.venv\Scripts\python.exe --version
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -c "import torch, ultralytics, cv2; print(torch.__version__, ultralytics.__version__, cv2.__version__); print(torch.cuda.is_available())"
+.\.venv\Scripts\python.exe -c "import numpy, pandas, matplotlib, PIL, yaml, pymupdf"
 ```
 
-Com o ambiente ativado, instale os pacotes:
+A montagem dos PDFs requer PyMuPDF. Análises opcionais de embeddings podem exigir dependências adicionais e pesos locais. Consulte os imports e os argumentos de cada rotina. Não modifique as verificações de versão para contornar incompatibilidades; registre o bloqueio.
 
-```bash
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m pip install -U ultralytics
+## 3. Dados e manifesto
+
+Obtenha os insumos de acordo com [README_DOWNLOAD_DRIVE.md](README_DOWNLOAD_DRIVE.md). Se já possui o dataset materializado, confira a integridade antes de qualquer execução. Se precisar reconstruí-lo, preserve os relatórios de auditoria e as decisões históricas de revisão. O preparador espera `data/processed/audit_v01/`, os ZIPs de labels e as imagens originais.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/audit_boccia_v01.py --help
+.\.venv\Scripts\python.exe scripts/prepare_experiment_v01.py
 ```
 
-A última linha garante a atualização do Ultralytics para uma versão com suporte à família YOLO26. **As versões ainda não estão fixadas em `requirements.txt`**; para os experimentos definitivos, a equipe deverá registrar as versões efetivamente utilizadas.
+A segunda chamada apenas planeja. A materialização em ambiente separado requer `--apply --confirm-provenance`, sendo a confirmação uma declaração de que a procedência dos grupos e a exceção de aparência azul foram efetivamente verificadas. Não confirme sem evidência. O script recusa uma pasta de saída já existente. Compare a divisão reconstruída com o manifesto versionado e não substitua a referência congelada para satisfazer uma checagem.
 
-Confira a instalação:
+## 4. Treinamento e avaliação
 
-```bash
-python -c "import ultralytics, cv2; print('Ultralytics:', ultralytics.__version__); print('OpenCV:', cv2.__version__)"
+Os comandos seguintes são planos sem execução de inferência ou treinamento. Para efetivamente executar uma rotina que exige `--run`, acrescente essa opção somente após a revisão dos insumos e da saída. O treinamento requer `yolo26s.pt` compatível com o checkpoint inicial histórico e a estrutura processada padrão.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/train_experiment_v01.py --mode generic
+.\.venv\Scripts\python.exe scripts/evaluate_experiment_cpu.py --mode generic --seeds 42 123 2026 13 18 --tests test_real test_p1p2 test_synthetic test_blue
+.\.venv\Scripts\python.exe scripts/audit_confidence_experiment_v01.py --seeds 42 123 2026 13 18
 ```
 
-Para conferir se o PyTorch reconhece uma GPU CUDA (opcional):
+O seletor explícito `--mode generic` restringe o treinamento aos 30 modelos do artigo. A avaliação convencional CPU usa, por padrão, apenas a semente 42 e os dois testes reais: a seleção acima evita essa redução. Preserve `job.json`, `completed.json`, `args.yaml`, `results.csv`, pesos e resumos; os arquivos existentes devem ser validados e não sobrescritos. A avaliação convencional CPU não é equivalente à auditoria de métricas com limiar de validação.
 
-```bash
-python -c "import torch; print('CUDA disponível:', torch.cuda.is_available())"
+## 5. Auditorias e recuperação de predições
+
+A auditoria da validação gera lotes com `summary_confidence.csv`. A referência consolidada usada pelas etapas posteriores é `runs/confidence_audit_v01/validation_thresholds_generic_v01.csv`. Recupere o arquivo histórico e confira a identidade dos 30 modelos e seus limiares. Se não estiver disponível, documente o bloqueio e valide a consolidação a partir dos lotes originais antes de continuar. Não há aqui um comando automatizado de consolidação verificado.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/audit_confidence_independent_v01.py --validation-csv runs/confidence_audit_v01/validation_thresholds_generic_v01.csv --output runs/confidence_audit_independent_v01_greedy
+.\.venv\Scripts\python.exe scripts/recover_predictions_batch_v01.py --dry-run
+.\.venv\Scripts\python.exe scripts/audit_validation_cpu_comparison_v01.py --dry-run
 ```
 
-> Se o computador tiver GPU NVIDIA e o comando retornar `False`, consulte a instalação de PyTorch adequada ao seu sistema/CUDA. Não é necessário ter GPU para testar o ambiente, mas o treinamento em CPU pode ser demorado.
+Esses comandos planejam/verificam os insumos. O caminho de saída explícito da auditoria independente é necessário para compatibilidade com os consumidores atuais. A execução real usa `--run` quando pertinente. Não misture auditorias produzidas por critérios de pareamento diferentes. O limiar individual é definido exclusivamente na validação e aplicado aos testes, sem reajuste por teste.
 
-## 3. Localização dos datasets: organização nova e formato legado
+O ZIP `experiments/v01/audits/validation_cpu_comparison_v01.zip` preserva registros históricos da validação complementar em CPU. Para consultar `validation_cpu_summary.csv`, extraia uma cópia em uma pasta temporária ou em uma saída nova, nunca por cima de uma execução existente. Se utilizar outro caminho nas análises estendidas, informe-o explicitamente com `--gap-validation-csv`.
 
-**Organização aprovada para os dados do Drive:** `data/roboflow/{youtube,local,synthetic}/v1/`, cada origem com `images/`, `labels/` e `data.yaml`. O script atual de divisão **ainda não aceita essa estrutura**.
+## 6. Gerar resultados editoriais
 
-O script **legado** de reorganização procura uma única exportação YOLO em:
-
-```text
-data/
-└── roboflow/
-    └── v1/
-        ├── data.yaml
-        ├── train/
-        │   ├── images/
-        │   └── labels/
-        ├── valid/
-        │   ├── images/
-        │   └── labels/
-        └── test/
-            ├── images/
-            └── labels/
+```powershell
+.\.venv\Scripts\python.exe scripts/generate_dataset_analysis_v01.py --dry-run
+.\.venv\Scripts\python.exe scripts/generate_analysis_v01.py --mode generic --dry-run
+.\.venv\Scripts\python.exe scripts/generate_model_cards.py --mode generic --dry-run
+.\.venv\Scripts\python.exe scripts/generate_extended_analysis_v01.py --mode generic --gap-validation-csv runs/validation_cpu_comparison_v01/validation_cpu_summary.csv --dry-run
+.\.venv\Scripts\python.exe scripts/export_presentation_figures_v01.py --dry-run
 ```
 
-**Não misture ou mova os três datasets novos para esse caminho legado.** A estrutura acima serve somente para compreender ou reproduzir o fluxo antigo. Na organização aprovada, cada imagem deve ter um `.txt` com o mesmo nome-base dentro da respectiva pasta `labels/` (um arquivo vazio pode representar uma imagem sem objetos).
+Confira a cobertura de modelos e testes, os insumos opcionais exigidos por cada representação e as saídas previstas. Retire `--dry-run` quando a cobertura for suficiente. Algumas rotinas dependem de gerações anteriores ou da seleção qualitativa aprovada; consulte o [catálogo dos scripts](../scripts/README.md). Não utilize opções de cobertura parcial para apresentar resultados como completos. O apêndice Generic completo contém 30 fichas e duas páginas iniciais; o layout editorial V04 não é um novo experimento de treinamento.
 
-No esquema de três classes atualmente usado pelo script:
+## 7. Testes e integridade
 
-```yaml
-train: train/images
-val: valid/images
-test: test/images
-names: ['blue_ball', 'red_ball', 'white_ball']
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe scripts/audit_v01_integrity.py
 ```
 
-**Atenção:** confira os índices das classes no `data.yaml` exportado e nas anotações. **Não substitua os nomes/índices automaticamente** se o dataset tiver outro esquema de classes. O `reorganizar_dataset.py` atual possui essa lista de três classes fixa no código e precisará ser adaptado para o experimento de classe genérica `bola`.
+A auditoria integral é somente leitura e exige os dados brutos, os dois esquemas de dados processados e os registros históricos dos modelos Generic. Os testes unitários não substituem a auditoria. Registre as saídas, códigos de retorno, versões, commit e limitações. Não trate a falta de um arquivo local como sucesso. Consulte [tests/README.md](../tests/README.md).
 
-## 4. Dividir o dataset com uma semente registrada (fluxo legado)
+## 8. Limites da reprodução
 
-**Atenção:** o comando abaixo só se aplica ao formato legado descrito acima, com pelo menos três grupos/vídeos distintos. **Não execute este divisor sobre os três datasets do Drive**, pois eles usam uma organização diferente e ainda não temos grupos independentes suficientes para o split por vídeo.
-
-Somente para reproduzir um experimento antigo compatível, execute na raiz:
-
-```bash
-python scripts/reorganizar_dataset.py --modo video --seed 42
-```
-
-O script:
-
-1. Reúne as imagens e anotações presentes em `train/`, `valid/` e `test/` do dataset de origem.
-2. Tenta manter frames de um mesmo vídeo no mesmo subconjunto.
-3. Produz uma nova divisão, por padrão **70% treino / 15% validação / 15% teste** (as proporções reais podem diferir devido ao agrupamento por vídeo).
-4. Gera a pasta `data/processed/video_seed42/`, incluindo `data.yaml`, `seed.txt` e `split_manifest.json`.
-
-**Limitações importantes antes de usar:**
-
-- O modo `video` exige **pelo menos três grupos/vídeos distintos**.
-- O reconhecimento de vídeo depende principalmente de nomes no padrão `..._mp4-0001...`. Imagens com outros nomes podem ser tratadas como grupos separados; é preciso revisar esse comportamento antes dos experimentos científicos.
-- O script **não sobrescreve** uma pasta de saída que já exista. Se `data/processed/video_seed42/` já existir, revise a pasta antes de escolher outra saída ou remover dados antigos.
-- **Não utilize `--modo aleatorio` para misturar frames correlacionados entre treino e teste** numa avaliação científica.
-- Esta etapa é a execução disponível hoje; **a metodologia definitiva de separação e os testes independentes ainda serão ajustados pela equipe**.
-
-Se você **já recebeu da equipe um dataset processado e validado**, com seu próprio `data.yaml`, **pule esta etapa** e use o caminho desse YAML diretamente na etapa 5.
-
-## 5. Treinar o modelo YOLO26s
-
-Com um dataset **já processado e validado** presente (por exemplo, um conjunto legado compatível), execute:
-
-```bash
-python scripts/train_yolo.py --data data/processed/video_seed42/data.yaml --modelo yolo26s.pt --epocas 80 --imgsz 640 --batch 8 --seed 42 --nome primeiro_teste_yolo26s
-```
-
-O que significam os principais argumentos:
-
-| Argumento | Significado |
-| --- | --- |
-| `--data` | Caminho do `data.yaml` do dataset escolhido |
-| `--modelo yolo26s.pt` | Usa a variante Small do YOLO26, definida para o TCC |
-| `--epocas 80` | Limite máximo de épocas solicitado ao treinamento |
-| `--imgsz 640` | Resolução de entrada |
-| `--batch 8` | Quantidade de imagens por lote |
-| `--seed 42` | Semente do treinamento |
-| `--nome primeiro_teste_yolo26s` | Nome da execução nos resultados |
-
-Na primeira execução, o Ultralytics pode baixar automaticamente o arquivo `yolo26s.pt`. O resultado será criado em uma pasta semelhante a:
-
-```text
-runs/detect/primeiro_teste_yolo26s/
-└── weights/
-    ├── best.pt
-    └── last.pt
-```
-
-O script usa `deterministic=True` e `workers=0`. **Ele ainda não configura explicitamente as políticas de data augmentation**, portanto os padrões da versão instalada do Ultralytics podem ser aplicados. **Não interprete este treinamento isolado como um dos experimentos controlados finais** sem antes revisar esse aspecto.
-
-Se houver erro de memória de GPU, considere reduzir o parâmetro `--batch`, por exemplo para `4` ou `2`, documentando a mudança.
-
-## 6. Fazer uma predição com o modelo treinado
-
-Escolha uma imagem que esteja disponível no computador (substitua o caminho de exemplo pelo arquivo real):
-
-```bash
-python scripts/predict.py --imagem data/processed/video_seed42/test/images/EXEMPLO.jpg --pesos runs/detect/primeiro_teste_yolo26s/weights/best.pt
-```
-
-**Substitua `EXEMPLO.jpg` pelo nome de uma imagem existente.**
-
-O script salva as imagens com as detecções em `runs/predict/` (em uma subpasta nomeada pelo Ultralytics). Os arquivos dessa pasta são locais e não são enviados automaticamente para o GitHub.
-
-## 7. Onde ficam as coisas?
-
-| Diretório/arquivo | Responsabilidade |
-| --- | --- |
-| `scripts/reorganizar_dataset.py` | Reunir e dividir o dataset com semente |
-| `scripts/train_yolo.py` | Treinar o detector |
-| `scripts/predict.py` | Executar inferência em uma imagem |
-| `data/roboflow/{youtube,local,synthetic}/v1/` | Datasets de origem organizados por fonte (novo padrão; ainda não processado automaticamente) |
-| `data/processed/` | Datasets reorganizados localmente |
-| `runs/detect/` | Saídas dos treinamentos e pesos |
-| `runs/predict/` | Imagens geradas por inferência |
-| `src/boccia_vision/` | Módulos futuros de detecção, homografia, tracking e medição |
-| `experiments/` | Local planejado para configurações e resultados experimentais |
-| `docs/` | Documentação do projeto |
-| `tests/` | Testes automatizados (ainda não implementados) |
-
-## 8. Problemas comuns
-
-**`FileNotFoundError: Dataset não encontrado`**  
-Confirme se o caminho fornecido em `--data` aponta para o `data.yaml` de um dataset processado e validado. O caminho padrão de `train_yolo.py` ainda usa o layout legado; os datasets originais separados por origem não podem ser treinados diretamente sem o processamento necessário.
-
-**`Divisao por video exige ao menos 3 videos/grupos de origem`**  
-O dataset não possui ao menos três grupos reconhecidos pelo script. Confira a quantidade de vídeos e o padrão de nomeação dos arquivos; não substitua por divisão aleatória sem avaliar o risco de vazamento entre conjuntos.
-
-**`A pasta ... ja existe. Nao sera sobrescrita`**  
-A saída já foi gerada anteriormente. Verifique os arquivos existentes; para executar uma nova divisão, informe outro diretório em `--saida`.
-
-**`ModuleNotFoundError: No module named 'ultralytics'`**  
-Ative o ambiente virtual criado na etapa 2 e reinstale as dependências nele.
-
-**Falha ao baixar `yolo26s.pt`**  
-Confira sua conexão e a versão do Ultralytics instalada.
-
-**Treinamento muito lento ou erro de memória**  
-Confira a disponibilidade de GPU e o valor de `--batch`. Registre quaisquer ajustes nos parâmetros para manter rastreabilidade.
-
-## 9. Limites desta primeira execução e próximos passos do projeto
-
-O fluxo legado disponível hoje (apenas com dataset compatível) é:
-
-```text
-Clonar → Instalar → Receber dataset legado → Dividir → Treinar YOLO26s → Predizer
-```
-
-O fluxo planejado para os datasets atuais do Drive é:
-
-```text
-Clonar → Preparar pastas → Sincronizar Drive → Validar/processar Real, Sintético e Híbrido → Treinar → Avaliar
-```
-
-O `setup_project.py` e o `download_datasets.py` já foram implementados. Primeiro execute `python scripts/setup_project.py` (ou a prévia com `--dry-run`); depois configure o rclone conforme `docs/README_DOWNLOAD_DRIVE.md` e execute `python scripts/download_datasets.py --version v1`. A construção dos conjuntos Real, Sintético e Híbrido ainda depende da refatoração de `reorganizar_dataset.py`.
-
-Ainda não estão implementados na branch `develop`:
-
-- Automação da matriz de experimentos comparativos.
-- Avaliações cruzadas entre as origens dos datasets.
-- Controle explícito das condições **com/sem augmentation**.
-- Alternância automática entre o esquema de **uma classe** e **três classes**.
-- Pipeline funcional de homografia, rastreamento, distâncias e determinação de resultados.
-
-Essas funcionalidades serão adicionadas conforme a metodologia do TCC evoluir. Até lá, siga as etapas acima como um **teste funcional de instalação, treinamento e inferência**, não como execução do protocolo científico completo.
-
-## Referências úteis
-
-- [Repositório Boccia Vision — branch develop](https://github.com/Ezbraz/boccia-vision/tree/develop)
-- [Instalação oficial do Ultralytics](https://docs.ultralytics.com/quickstart/)
-- [Modelos YOLO26](https://docs.ultralytics.com/models/yolo26/)
-- [Guia oficial de treinamento](https://docs.ultralytics.com/modes/train/)
+O V01 possui divisão fixa por grupos, 240 imagens por composição, validação comum e quatro testes. O teste de variação de aparência compartilha geometria/layouts com outras cenas sintéticas, portanto não representa independência espacial irrestrita. Diferenças de hardware e ambiente podem afetar resultados numéricos. A documentação não comprova equivalência bit a bit de novas execuções; compare-as com os registros originais e preserve a procedência de ambas.

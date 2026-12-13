@@ -1,153 +1,188 @@
-# Metodologia experimental — Boccia Vision
+# Metodologia experimental — Boccia Vision 01 (V01)
 
-**Versão:** 22/11/2026  
-**Propósito:** referência científica e técnica para a implementação do projeto de TCC.  
-**Status dos itens:** **DECIDIDO**, **PROPOSTO**, **PENDENTE**. Nada neste documento implica que os experimentos já foram executados.
+**Trabalho:** Boccia Vision: análise da contribuição de dados sintéticos para a detecção de bolas de bocha paralímpica.
 
-## 1. Questão de pesquisa e objetivos
+**Escopo:** protocolo experimental definitivo do artigo, documentado em 13/12/2026. Esta revisão substitui o planejamento de 22/11/2026. Os números e parâmetros descrevem o V01, não o piloto nem propostas posteriores.
 
-Investigar como a origem e a composição dos dados de treinamento influenciam a detecção de bolas na bocha paralímpica, especialmente diante de variações de câmeras, distância, oclusão, iluminação, quadras e eventos de jogo.
+## 1. Questão de pesquisa e desenho experimental
 
-O objetivo principal é comparar um detector **YOLO26s** treinado com dados **reais**, **sintéticos** e **híbridos**, mensurando desempenho e generalização em cenas independentes. Objetivos secundários: estudar o efeito de data augmentation, comparar classificação por cor versus uma classe genérica, verificar robustez por domínio de origem e tornar as avaliações reprodutíveis.
+Investigar como a composição dos dados de treinamento (real, sintética ou híbrida) afeta a detecção genérica de bolas de bocha paralímpica e como esse desempenho varia com o aumento de dados e entre sementes de treinamento. A comparação mantém a arquitetura YOLO26s, o número de imagens de treino, as divisões de dados, os parâmetros comuns e os conjuntos de avaliação fixos.
 
-O TCC mais amplo também prevê homografia para vista superior, tracking, distâncias entre bolas e identificação da bola vencedora mais próxima do jack. **Essas são etapas separadas da matriz principal de detecção**; não são resultados já demonstrados.
+O artigo analisa a taxonomia **Generic**, na qual as bolas azuis, vermelhas e brancas são reunidas na classe `ball`. O suporte à taxonomia Color permanece no código quando implementado, mas não constitui resultado do artigo. Homografia, rastreamento, medição de distâncias e determinação da bola vencedora não integram o escopo experimental.
 
-## 2. Fontes de imagem e papel experimental
+| Fator | Níveis |
+| --- | --- |
+| Composição | Real, sintética e híbrida balanceada |
+| Aumento de dados | Desativado (`off`) e ativado (`on`) |
+| Sementes de treinamento | 42, 123, 2026, 13, 18 |
+| Semente da divisão | 42, fixa para todas as execuções |
+| Arquitetura | YOLO26s |
+| Taxonomia analisada | Generic |
 
-| Origem | Código | Descrição | Papel |
-|---|---|---|---|
-| YouTube | Y | Frames de partidas publicados em vídeo | Parte do dataset Real; avaliação por origem |
-| Local | L | Gravações autorais em quadra | Parte do dataset Real; avaliação por origem |
-| Sintético | S | Cenas em SketchUp + V-Ray | Dataset Sintético e mistura híbrida |
-| Real | R | Combinação de Y e L | Cenário principal |
-| Híbrido balanceado | H-bal | Combinação controlada de Y, L e S | Cenário principal |
-| Híbrido completo | H-full | Total de dados elegíveis de Y, L, S | Estudo complementar |
+Total: **3 × 2 × 5 = 30 modelos Generic**. Os quatro testes produzem 120 combinações modelo–teste. A repetição com cinco sementes mensura a variabilidade do treinamento sobre a mesma divisão; não equivale à validação cruzada nem a cinco divisões independentes.
 
-**DECIDIDO:** Y e L formam um só cenário **Real** para treino principal, mas suas origens são preservadas nos manifests e métricas. O híbrido **balanceado** é utilizado nos experimentos centrais; o **completo** fica como análise complementar. A política exata de balanceamento, respeitando grupos independentes, continua **PENDENTE**.
+## 2. Dados e anotação
 
-### Produção de dados sintéticos
+O acervo real combina frames de vídeos de partidas e imagens capturadas localmente. O acervo sintético reúne cenas produzidas com modelos de quadra e bolas em SketchUp, Blender e Lumion, incluindo imagens de bolas isoladas. Os ambientes sintéticos variam a aparência, a câmera e a disposição das bolas, sem pressupor independência geométrica entre todas as famílias de cenas.
 
-Usar o modelo de quadra do SketchUp + V-Ray para variar cores/texturas do piso, iluminação, câmera, distância, posicionamento, oclusão e presença de bolas fora da quadra, quando compatível com o caso de uso. As variações devem ser rastreadas por **família de cena**. **PROPOSTO:** automatizar anotações com máscaras/IDs de objeto, convertendo-as em bounding boxes YOLO via Python/OpenCV, mas somente após verificar a qualidade das anotações geradas.
+As caixas delimitadoras foram anotadas manualmente no Roboflow segundo um protocolo comum aos dados reais e sintéticos. Incluem-se bolas reconhecíveis, inclusive pequenas, parcialmente ocluídas, cortadas nas bordas ou fora da quadra; a caixa delimita a parte visível. Objetos indistinguíveis do fundo não são anotados. Não foi imposto um tamanho mínimo formal. A exportação não incorpora aumento de dados nem redimensionamento experimental no Roboflow. A conversão para Generic preserva as caixas e reúne as classes de cor.
 
-### Política de anotação
-
-Anotar consistentemente bolas detectáveis, inclusive parcialmente ocluídas, respeitando critérios documentados para objetos muito pequenos, ambíguos ou fora da quadra. Evitar que a regra de inclusão mude entre origens. Uma imagem sem objetos pode ser um negativo válido. Inspecionar o impacto de redimensionamento em bolas pequenas, particularmente em 640 px.
-
-## 3. Exportação e padronização
-
-**DECIDIDO:** exportações em **YOLO26 (Object Detection)** no Roboflow, preservando arquivos de imagem, labels `.txt` e `data.yaml` com resolução original quando possível. As tags de proveniência são `youtube`, `local`, `synthetic`. Não aplicar augmentation no Roboflow para não perder o controle do protocolo experimental; aplicar transformações exclusivamente no treinamento quando o regime exigir.
-
-Estrutura das entradas locais planejada para sincronização com o Drive (não versionadas no Git):
+As entradas históricas esperadas pelas rotinas são:
 
 ```text
 data/roboflow/
-  youtube/v1/
-  local/v1/
-  synthetic/v1/
+├── real_v01/
+│   ├── images/
+│   └── real_v01_yolo26_labels.zip
+└── synthetic_v01/
+    ├── images/
+    └── synthetic_v01_yolo26_labels.zip
 ```
 
-Na versão `v1` presente no Google Drive, cada origem contém `images/`, `labels/` e `data.yaml` diretamente em sua pasta. As versões `v2` preservarão a separação por origem. Outras exportações podem trazer `train/valid/test`, mas esses splits **não devem ser assumidos como os splits científicos finais**.
+As anotações originais e as imagens devem ser preservadas. O clone Git não contém esses acervos. A disponibilidade pública e os direitos de redistribuição não são inferidos da existência do código.
 
-### Esquemas de classes
+## 3. Auditoria, divisão e composição dos conjuntos
 
-- **Específico por cor:** `blue_ball`, `red_ball`, `white_ball` (branca/jack), observando a nomenclatura validada dos datasets.
-- **Genérico:** `ball`, unindo as três classes sem alterar as bounding boxes.
+O script `scripts/audit_boccia_v01.py` inventaria imagens, anotações e grupos, registra dimensões e hashes e identifica duplicatas e candidatos a similaridade perceptual. As decisões de procedência e similaridade são insumos da preparação; a similaridade automatizada, por si só, não comprova independência semântica. O script `fix_cristina_filenames.py` registra a correção histórica de 48 nomes afetados pela codificação do rclone; não deve ser reaplicado automaticamente a um acervo já corrigido.
 
-O script legado lista IDs com nomes na ordem azul, vermelha, branca; **validar os nomes e IDs em cada `data.yaml` antes de mesclar**. Reindexar pelas classes semânticas e rejeitar nomes desconhecidos até haver decisão explícita.
+A preparação `scripts/prepare_experiment_v01.py` fixa a semente 42, separa grupos por procedência, seleciona as imagens dos treinamentos e materializa a estrutura `data/processed/experiment_v01_seed42/`. As decisões sobre independência e a exceção de aparência devem ser confirmadas antes da materialização (`--apply --confirm-provenance`). O manifesto de referência é [`experiments/v01/boccia_v01_split_seed42.csv`](experiments/v01/boccia_v01_split_seed42.csv).
 
-## 4. Divisões, independência e prevenção de vazamento
+### 3.1. Divisão do acervo
 
-**DECIDIDO:** divisão por grupos, não por frames aleatórios. Para vídeos reais, o grupo deve representar vídeo, partida, sessão ou outro conjunto de frames altamente correlacionados. Para imagens sintéticas, utilizar família de cena/renderização. Variações de um mesmo frame/objeto não atravessam treino, validação e teste.
+| Papel | Imagens | Instâncias anotadas |
+| --- | ---: | ---: |
+| Pool elegível para treinamento | 736 | 9.128 |
+| Validação comum | 125 | 1.006 |
+| Teste real | 123 | 711 |
+| Teste da partida local | 113 | 763 |
+| Teste sintético | 49 | 1.809 |
+| Teste de variação de aparência | 60 | 1.166 |
+| **Total** | **1.206** | **14.583** |
 
-- Manter dados de teste **congelados e não utilizados** em treinamento, augmentation, balanceamento ou escolha de hiperparâmetros.
-- Preservar os mesmos testes e regras de divisão nas comparações entre cenários; as três sementes de treino **não devem refazer o split**.
-- Registrar uma tabela/manifesto com `image_id`, `source`, `group_id`, `split`, `dataset_version` e arquivo de anotação; procurar duplicatas e imagens quase idênticas.
-- **PENDENTE:** definir percentuais finais e um conjunto real independente, considerando a quantidade efetiva de partidas, sessões e famílias de renderização.
+| Treinamento | Imagens reais | Imagens sintéticas | Total de imagens | Instâncias anotadas |
+| --- | ---: | ---: | ---: | ---: |
+| Real | 240 | 0 | 240 | 2.004 |
+| Sintético | 0 | 240 | 240 | 4.916 |
+| Híbrido | 120 | 120 | 240 | 3.466 |
 
-**Estado do código:** `scripts/reorganizar_dataset.py` tem atualmente proporção padrão 70/15/15 e entrada fixa `data/roboflow/v1`. Esses valores e caminhos são **implementação legada, não protocolo final aprovado**. Se a diversidade de grupos for insuficiente para separar conjuntos de forma independente, registrar a limitação e ampliar o acervo ou rever o desenho experimental, sem criar falsa independência.
+O híbrido utiliza subconjuntos dos treinamentos real e sintético. As três composições não são conjuntos disjuntos: seus totais não devem ser somados como se fossem imagens únicas. O balanceamento controla o número de imagens, não o número de instâncias anotadas nem a distribuição de tamanhos, densidade ou cenários.
 
-## 5. Matriz principal de treinamentos
+### 3.2. Grupos congelados
 
-| Fator | Valores |
-|---|---|
-| Treino | Real (Y+L), Sintético (S), Híbrido balanceado (Y+L+S) |
-| Augmentation | Sem / Com (somente no treino) |
-| Classificação | Por cor / Genérica |
-| Semente do treino | 42 / 123 / 2026 |
-| Modelo | YOLO26s (checkpoint `yolo26s.pt`) |
+Os identificadores abaixo são os do código de preparação e do manifesto; preservá-los para rastreabilidade.
 
-**Total principal: 3 × 2 × 2 × 3 = 36 treinamentos.** A proposta anterior de 48 execuções incluía YouTube e local como dois cenários de treinamento separados; foi substituída pela categoria agregada **Real**.
+| Domínio | Grupo | Papel |
+| --- | --- | --- |
+| Real | `court1` | Validação |
+| Real | `hk_court1_trecho` | Pool |
+| Real | `sp2026_day06_pairs_teams` | Pool |
+| Real | `paris2024_cristina_bc2` | Teste real |
+| Real | `stephen_mcguire_bc4` | Teste real |
+| Real | `local_p1_p2_same_match` | Teste da partida local |
+| Sintético | `blender_onlyBalls` | Pool |
+| Sintético | `lumion_court01`, `lumion_court02`, `lumion_court04`, `lumion_court05` | Pool |
+| Sintético | `lumion_court06` | Validação |
+| Sintético | `lumion_court07` | Teste sintético |
+| Sintético | `lumion_court03` | Teste de variação de aparência |
 
-### Comparações complementares
+O teste real (`test_real`) utiliza partidas externas reservadas. O teste da partida local (`test_p1p2`) reúne trechos P1 e P2 de uma mesma partida, não duas partidas independentes. O teste sintético (`test_synthetic`) utiliza o grupo reservado Court 07. O teste de variação de aparência (`test_blue`) utiliza Court 03, que compartilha geometria e layouts com outras cenas sintéticas; é uma avaliação complementar de mudança de aparência, não um teste espacial plenamente independente (OOD). O manifesto registra essa exceção.
 
-1. **Híbrido completo**, sem limite de balanceamento, como estudo adicional (quantidade de execuções e composição final **PENDENTES**).
-2. **Generalização entre domínios:** avaliar modelos em dados independentes Y, L e S e, se disponível, em um teste real externo congelado. É necessário identificar explicitamente quando o domínio de teste não é totalmente independente.
-3. **Desempenho em situações difíceis:** bolas pequenas/distantes, oclusão, mudanças de piso, câmera e luz, quando houver metadados confiáveis.
-4. **Piloto reduzido:** cerca de **120 imagens por origem** para testar integridade, preparação, treinamento e avaliação, **não** para defender conclusões finais.
+A divisão, a validação e os testes são fixos entre as composições e sementes. Os testes não são utilizados para selecionar hiperparâmetros, épocas ou limiares individuais.
 
-## 6. Treinamento e comparação justa
+## 4. Treinamento
 
-**DECIDIDO:** usar a família YOLO26, modelo YOLO26s, com Ultralytics, mantendo igualdade de protocolo entre os cenários. **PENDENTE:** definir `imgsz`, `epochs`, `batch`, `patience`, política de augmentation específica, taxa de aprendizagem, orçamento de hardware e demais hiperparâmetros.
+A rotina `scripts/train_experiment_v01.py` treina os modelos a partir de `yolo26s.pt`, registra as configurações por execução e conserva `best.pt`, `last.pt`, `results.csv` e os registros de conclusão. O ambiente histórico utiliza Python 3.12.10, Ultralytics 8.4.216, PyTorch 2.15.0+cu132 e GPU NVIDIA GeForce GTX 1660 SUPER. O script verifica as versões de Ultralytics e PyTorch.
 
-Controlar checkpoint inicial, conjuntos de teste, configurações, épocas máximas, early stopping, resolução, batch e métrica. Variar **somente o fator estudado** e não selecionar modelos pelo teste. Registrar versão Python/Ultralytics/PyTorch, GPU, seed, parâmetros, revisão Git e versão do dataset.
+| Parâmetro | Valor |
+| --- | --- |
+| Resolução (`imgsz`) | 960 |
+| Batch | 2 |
+| Épocas máximas | 120 |
+| Patience | 20 |
+| Otimizador | AdamW |
+| `lr0` | 0,001 |
+| `lrf` | 0,01 |
+| `weight_decay` | 0,0005 |
+| `warmup_epochs` | 3 |
+| AMP | Desativado |
+| Modo determinístico | Ativado |
+| `workers` | 0 |
+| `multi_scale` | 0 |
+| Pré-treinamento | Ativado |
+| `cos_lr` | Desativado |
 
-**Estado verificado em 22/11/2026:** `scripts/train_yolo.py` já usa **`yolo26s.pt` por padrão**. Seu `--data` padrão ainda aponta para `data/roboflow/v1/data.yaml` (layout legado); usar `--data` explicitamente com o YAML de um conjunto processado e validado enquanto não houver refatoração.
+As configurações completas são preservadas no código e nos registros de cada execução. O número efetivo de épocas pode variar em função da parada antecipada. As avaliações utilizam o checkpoint `best.pt` da execução original, sem retreinamento ou seleção pelo teste. Nos resumos das curvas de treinamento, a época de pico é identificada pelo maior mAP50–95 de validação registrado, tomando a primeira ocorrência em caso de empate; não se deve confundir esse resumo com uma seleção retrospectiva de pesos no teste.
 
-## 7. Métricas e análise quantitativa
+### 4.1. Aumento de dados
 
-**PROPOSTO:** registrar precisão, recall, F1, `mAP@0.50`, `mAP@0.50:0.95`, métricas por classe e por domínio de teste, matrizes de confusão e exemplos de falsos positivos/negativos. Apresentar média, desvio-padrão e amplitude entre as **três sementes**, com o mesmo split.
+| Parâmetro | OFF | ON |
+| --- | ---: | ---: |
+| `hsv_s` | 0 | 0,15 |
+| `hsv_v` | 0 | 0,25 |
+| `degrees` | 0 | 5 |
+| `translate` | 0 | 0,05 |
+| `scale` | 0 | 0,15 |
+| `fliplr` | 0 | 0,50 |
 
-Comparar modelo por cor com modelo genérico em uma **base semântica comum** quando necessário: por exemplo, agregar as previsões por cor como `ball` para cálculo compatível, além de reportar separadamente as métricas por classe. Não comparar diretamente métricas de tarefas com espaços de classes distintos sem explicar a conversão.
+Os demais parâmetros explicitamente controlados (`hsv_h`, `shear`, `perspective`, `flipud`, `bgr`, `mosaic`, `mixup`, `cutmix`, `copy_paste`) são zerados nos dois regimes. Não são utilizadas transformações Albumentations personalizadas. OFF significa desativação das transformações especificadas pelo protocolo; não significa ausência das operações necessárias de pré-processamento da rede. As transformações ON são aplicadas no treinamento, não nos testes.
 
-A análise deve distinguir qualidade **in-domain** de generalização **cross-domain**, e reconhecer diferenças de tamanho/composição, ruído de anotação e número de grupos independentes. Relatar limitações, não atribuir causalidade sem controle apropriado.
+## 5. Avaliação e auditorias
 
-## 8. Reprodutibilidade e organização dos artefatos
+### 5.1. Avaliação convencional
 
-**PROPOSTO:** manter configurações, manifestos e métricas em `experiments` (versionáveis) e dados/pesos grandes em `data/processed/` e `runs/` (ignorados pelo Git):
+`scripts/evaluate_experiment_cpu.py` avalia os checkpoints originais nos quatro testes, com CPU, resolução 960, batch 2, duas threads por padrão, `workers=0`, precisão de ponto flutuante padrão (`half=False`) e sem aumento de dados na inferência. A avaliação convencional utiliza a API de validação da Ultralytics e registra suas métricas originais, sem substituir os resultados do treinamento.
 
-```text
-experiments/
-  configs/
-  manifests/
-  results/
-data/
-  processed/
-runs/
-```
+O mAP50 resume a precisão média para IoU 0,50; o mAP50–95 agrega a precisão média nos limiares de IoU de 0,50 a 0,95, em incrementos de 0,05. O mAP decorre da curva precisão–recall, não da escolha posterior de um único limiar individual de confiança. A confiança mínima de coleta, o limite de detecções e as demais opções de pós-processamento podem influenciar a avaliação; não se afirma invariância a esses parâmetros.
 
-Campos mínimos: `experiment_id`, `dataset_variant`, `augmentation`, `class_mode`, `train_seed`, `split_id`, `dataset_version`, `checkpoint`, `imgsz`, `epochs`, `batch`, `patience`, `versions`, `hardware`, `git_commit`, `metrics`. Não versionar credenciais ou caminhos sensíveis.
+### 5.2. Determinação do limiar de validação
 
-## 9. Estado dos arquivos e backlog técnico
+`scripts/audit_confidence_experiment_v01.py` determina, para cada modelo, um limiar individual a partir da curva F1 do conjunto de validação. Parte-se da confiança mínima 0,001; utiliza-se a curva média F1, suavizada pela função `smooth` da Ultralytics (fator 0,1). Seleciona-se o primeiro máximo da curva suavizada e aplica-se o piso de 0,001. O pico suavizado orienta a escolha do limiar, não substitui o F1 recalculado das contagens nesse limiar.
 
-O repositório `Ezbraz/boccia-vision` na branch `develop` foi inspecionado em 22/11/2026:
+Os limiares fixos investigados são 0,001; 0,10; 0,25; 0,50 e 0,75, além do limiar individual. Os valores da validação são preservados e usados sem ajuste nos quatro testes. O termo editorial **com limiar de validação** corresponde aos identificadores históricos `operational`, `optimal` e `F1_op` quando utilizados nesse sentido. Os nomes internos e os artefatos originais não são renomeados retroativamente.
 
-| Arquivo | Estado verificado |
-|---|---|
-| `scripts/train_yolo.py` | Treinamento Ultralytics; modelo padrão `yolo26s.pt`, mas `--data` ainda aponta para o layout legado |
-| `scripts/reorganizar_dataset.py` | Reorganiza **uma** exportação `data/roboflow/v1`; ainda sem composição Y/L/S e híbridos |
-| `scripts/predict.py` | Inferência com pesos locais |
-| `requirements.txt` | `ultralytics`, `opencv-python`, sem pinagem de versões |
-| ``, `tests`, `experiments/`, `src/boccia_vision/` | Estruturas iniciais disponíveis |
-| `.gitignore` | Ignora dados Roboflow, processados, vídeos, pesos e `runs` |
+### 5.3. Auditoria independente
 
-**Próximas implementações propostas, ainda não concluídas:**
+`scripts/audit_confidence_independent_v01.py` realiza uma inferência por combinação modelo–teste e recalcula métricas e registros detalhados a partir das mesmas predições pós-processadas. Configuração: CPU, duas threads por padrão, resolução 960, batch 2, confiança mínima 0,001, IoU de supressão 0,70 quando aplicável e `max_det=300`. O IoU de supressão não é o IoU de associação com a anotação.
 
-1. Validar em computador da equipe a autenticação e a sincronização via `download_datasets.py` das exportações do Google Drive para `data/roboflow/{youtube,local,synthetic}/v1`. `setup_project.py` já está implementado para inicializar as pastas locais.
-2. Inventariar imagens, grupos, labels, classes, duplicatas e diferenças entre origens.
-3. Corrigir padronização e validar classes por nome semântico.
-4. Planejar e congelar splits independentes, documentando o teste externo real.
-5. Implementar construção dos datasets Real, Sintético, Híbrido balanceado e Híbrido completo, preservando grupos e manifestos.
-6. Atualizar o caminho padrão de dados no treinamento, controlar regimes de augmentation e registrar parâmetros por experimento (modelo padrão já é YOLO26s).
-7. Rodar piloto, validar avaliação cruzada e depois a matriz principal de 36 execuções.
+No pareamento Generic (`ultralytics_8_4_216_confidence_greedy_v1`), conservam-se as predições com confiança estritamente superior ao limiar. Processam-se as candidatas em ordem decrescente de confiança, com ordenação estável em empates. Cada predição é associada à anotação ainda disponível de maior IoU, se esse IoU for estritamente superior a 0,50. Cada anotação e cada predição podem integrar no máximo um par. O script também confere as contagens contra a implementação nativa prevista. Predições não associadas são falsos positivos; anotações não associadas são falsos negativos.
 
-## 10. Questões em aberto
+As métricas em um limiar são:
 
-- Quantos vídeos, partidas, sessões e famílias sintéticas independentes existem por origem?
-- Qual será o split final e o teste real independente?
-- Como balancear origens sem quebrar independência entre grupos?
-- Qual resolução (640/960/1280) e quais parâmetros serão usados no protocolo definitivo?
-- Qual política de augmentation respeita as características físicas das cenas?
-- A exportação de máscaras de objetos no V-Ray será confiável para anotações automáticas?
-- Quais avaliações complementares caberão no tempo e no orçamento computacional?
+- Precisão = TP / (TP + FP).
+- Recall = TP / (TP + FN).
+- F1-score = 2TP / (2TP + FP + FN).
 
-**Princípio central:** rastreabilidade, prevenção de vazamento e comparações científicas controladas, distinguindo decisões, propostas e resultados medidos.
+Denominadores nulos são tratados conforme as rotinas implementadas. O F1 calculado no teste com limiar de validação não corresponde necessariamente ao máximo F1 possível naquele teste. Não se escolhe o limiar usando os rótulos do teste.
+
+A matriz completa possui 120 combinações modelo–teste. Para cinco limiares fixos e um individual, há 720 combinações previstas modelo–teste–limiar (preservando o significado de eventuais coincidências numéricas entre limiares). Os resultados são registrados por modelo, teste, limiar e imagem.
+
+### 5.4. Comparação complementar de validação em CPU
+
+`scripts/audit_validation_cpu_comparison_v01.py` reavalia a validação dos checkpoints Generic para comparar os registros originais com os resultados em CPU. Essa auditoria não é um novo treinamento nem substitui retroativamente os resultados originais. Seus resultados históricos estão preservados em [`experiments/v01/audits/validation_cpu_comparison_v01.zip`](experiments/v01/audits/validation_cpu_comparison_v01.zip). A recuperação das predições usa `recover_predictions_v01.py` e `recover_predictions_batch_v01.py`, conferindo a procedência e a concordância com a auditoria de referência.
+
+## 6. Análises e interpretação
+
+Os scripts `generate_dataset_analysis_v01.py`, `generate_analysis_v01.py` e `generate_extended_analysis_v01.py` produzem caracterização dos conjuntos, comparações entre composições, análise de aumento de dados, generalização, objetos pequenos, localização espacial e exemplos qualitativos. A análise de tamanho utiliza a medida definida pelas rotinas no espaço de referência de 960 px, com faixas até 8, de 8 a 16, de 16 a 32 e acima de 32 px na auditoria independente (limites superiores inclusivos, exceto a última faixa aberta). Não se deve misturar essas faixas com os intervalos de outras representações sem verificar suas convenções.
+
+As comparações agregadas apresentam a média e o desvio-padrão entre cinco sementes. A análise do efeito do aumento de dados utiliza diferenças ON − OFF pareadas pela mesma composição, semente e teste, expressas em pontos percentuais quando as métricas são apresentadas em porcentagem. Análises de localização consideram as detecções corretamente pareadas, com comparação de pares comuns quando aplicável, usando IoU e erro de centro no espaço da imagem. Os erros em pixels não representam distâncias físicas na quadra.
+
+As fichas individuais (`generate_model_cards.py`) preservam o vínculo com os identificadores computacionais e com as matrizes originais transcritas. Os exportadores e a rotina histórica de correção da Figura 02 atuam sobre representações derivadas; não alteram os pesos nem os resultados medidos.
+
+A interpretação é condicionada à amostra de partidas, ambientes, câmera, densidade de bolas e distribuição de tamanhos disponível. O balanceamento por imagem não controla a quantidade de bolas anotadas; a variabilidade entre sementes não mensura a variabilidade de novas amostras independentes. A comparação é experimental e descritiva: não implica superioridade universal de uma composição nem demonstra significância estatística sem um teste específico. Em particular, `test_blue` não demonstra generalização espacial independente.
+
+## 7. Rastreabilidade e reprodução
+
+| Artefato | Localização |
+| --- | --- |
+| Manifesto congelado | `experiments/v01/boccia_v01_split_seed42.csv` |
+| Matrizes originais transcritas | `experiments/v01/generic_original_confusion_matrices.csv` |
+| Auditoria complementar histórica | `experiments/v01/audits/validation_cpu_comparison_v01.zip` |
+| Dados processados locais | `data/processed/experiment_v01_seed42/` |
+| Treinamentos originais locais | `runs/experiment_v01/` |
+| Avaliações e análises locais | Subdiretórios específicos de `runs/` |
+
+Os identificadores dos modelos seguem `generic_{real|synthetic|hybrid}_aug_{off|on}_seed{semente}`. A divisão congelada, os hashes, os pesos iniciais e finais, o ambiente, as configurações e as saídas originais devem ser preservados. O script `audit_v01_integrity.py` confere a integridade dos artefatos locais e do manifesto. O catálogo [`scripts/README.md`](scripts/README.md) documenta entradas, saídas, opções e ordem de execução; nele também são registradas as diferenças de nomes entre diretórios históricos e padrões atuais.
+
+O arquivo `requirements.txt` é uma lista básica de dependências, não um lockfile do ambiente histórico. A reprodução integral depende do acesso autorizado aos dados e pesos, dos registros intermediários e de ambiente compatível. A aprovação dos testes automatizados não demonstra, isoladamente, a reprodução integral dos resultados científicos. Não recriar resultados ausentes por aproximação, sobrescrever evidências históricas, atualizar dependências indiscriminadamente ou alterar o manifesto para contornar falhas de integridade.
+
+**Base desta revisão:** implementação dos scripts V01 e manifesto experimental versionados no commit `47ca389e8f41e2718dfc61a9b6122b8043a2983f`, complementados pelo protocolo do artigo e pelos registros históricos do projeto. O commit identifica a revisão documental do código consultado; não deve ser interpretado como o commit original de treinamento de todos os modelos.

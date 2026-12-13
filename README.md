@@ -69,7 +69,7 @@ boccia-vision/
 │       ├── boccia_v01_split_seed42.csv
 │       ├── generic_original_confusion_matrices.csv
 │       └── audits/               # Registros históricos de auditoria
-├── scripts/                      # 18 scripts científicos do V01
+├── scripts/                      # 14 scripts científicos do V01
 ├── tests/                        # Testes automatizados
 ├── data/                         # Dados locais, não fornecidos pelo clone
 │   ├── roboflow/
@@ -128,7 +128,6 @@ flowchart TD
     J --> K
     D --> K
     I --> K
-    K --> L[Exportação científica]
 ```
 
 Os exemplos abaixo são comandos de inspeção ou planejamento, não de retreinamento:

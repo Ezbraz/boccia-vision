@@ -6,13 +6,11 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
-from zipfile import ZIP_STORED, ZipFile
 
 from PIL import Image
 import yaml
 
 from scripts import generate_model_cards as cards
-from scripts import export_representations_review as review
 
 
 def write_csv(path, rows):
@@ -122,35 +120,6 @@ class ModelCardsTests(unittest.TestCase):
         self.assertEqual(card.peak, original_metrics)
         self.assertEqual(card.validation, original_validation)
         figure.clear()
-
-    def test_review_zip_preserves_pdfs_and_skips_single_card_generation(self):
-        base = self.root / 'runs/model_cards_v01'
-        complete = base / '20260101_batch'
-        pilot = base / '20260102_pilot'
-        for generation, count in ((complete, 30), (pilot, 1)):
-            for extension in ('png', 'pdf'):
-                (generation / 'generic' / extension).mkdir(parents=True)
-            for i in range(count):
-                file = f'generic_model_{i}'
-                Image.new('RGB', (4,4)).save(generation / 'generic/png' / f'{file}.png')
-                (generation / 'generic/pdf' / f'{file}.pdf').write_bytes(b'%PDF-original-'+bytes([i]))
-            for filename in ('Apendice_A_Generic.pdf', 'model_cards_summary.csv', 'coverage.csv',
-                             'original_confusion_matrices.csv', 'generation_config.json'):
-                (generation / filename).write_bytes(filename.encode())
-        export = self.root / 'export'
-        export.mkdir()
-        with redirect_stdout(io.StringIO()):
-            review.export_group(review.CARD_GROUP, 'model_cards_v01', 1, root=self.root, output=export)
-        with ZipFile(export / f'{review.CARD_GROUP}.zip') as archive:
-            names = archive.namelist()
-            self.assertEqual(sum(name.endswith('.jpg') for name in names), 30)
-            self.assertEqual(sum(name.endswith('.pdf') for name in names), 31)
-            self.assertFalse(any(pilot.name in name for name in names))
-            self.assertIn('manifest_exportacao.csv', names)
-            self.assertIn(f'{complete.name}/original_confusion_matrices.csv', names)
-            for name in (name for name in names if name.endswith('.pdf')):
-                self.assertEqual(archive.getinfo(name).compress_type, ZIP_STORED)
-                self.assertEqual(archive.read(name), (base / name).read_bytes())
 
     def make_run(self, card):
         path = card.path

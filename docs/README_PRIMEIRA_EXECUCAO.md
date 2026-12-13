@@ -76,7 +76,6 @@ O ZIP `experiments/v01/audits/validation_cpu_comparison_v01.zip` preserva regist
 .\.venv\Scripts\python.exe scripts/generate_analysis_v01.py --mode generic --dry-run
 .\.venv\Scripts\python.exe scripts/generate_model_cards.py --mode generic --dry-run
 .\.venv\Scripts\python.exe scripts/generate_extended_analysis_v01.py --mode generic --gap-validation-csv runs/validation_cpu_comparison_v01/validation_cpu_summary.csv --dry-run
-.\.venv\Scripts\python.exe scripts/export_presentation_figures_v01.py --dry-run
 ```
 
 Confira a cobertura de modelos e testes, os insumos opcionais exigidos por cada representação e as saídas previstas. Retire `--dry-run` quando a cobertura for suficiente. Algumas rotinas dependem de gerações anteriores ou da seleção qualitativa aprovada; consulte o [catálogo dos scripts](../scripts/README.md). Não utilize opções de cobertura parcial para apresentar resultados como completos. O apêndice Generic completo contém 30 fichas e duas páginas iniciais; o layout editorial V04 não é um novo experimento de treinamento.

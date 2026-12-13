@@ -8,7 +8,7 @@ Esta documentação descreve o experimento definitivo de detecção genérica de
 | [Metodologia](../METHODOLOGY.md) | Protocolo científico e limitações |
 | [Acesso aos dados](README_DOWNLOAD_DRIVE.md) | Obtenção autorizada e organização dos insumos |
 | [Guia de reprodução](README_PRIMEIRA_EXECUCAO.md) | Ambiente, verificações e fluxo de execução |
-| [Catálogo de scripts](../scripts/README.md) | Entradas, saídas e argumentos das 18 rotinas |
+| [Catálogo de scripts](../scripts/README.md) | Entradas, saídas e argumentos das 14 rotinas |
 | [Artefatos versionados](../experiments/README.md) | Referências e auditorias preservadas |
 | [Testes](../tests/README.md) | Verificação automatizada e auditoria de integridade |
 

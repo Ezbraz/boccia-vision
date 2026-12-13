@@ -55,7 +55,6 @@ Arquivos versionados de referência:
 O SHA-256 esperado do manifesto deve ser obtido do próprio `scripts/audit_v01_integrity.py`, não recalculado e redefinido para aceitar um arquivo alterado. Compare a cópia processada com a referência. Conserve também hashes de imagens, anotações, pesos, configurações, arquivos de resultados e marcadores de conclusão.
 
 - Não sobrescreva dados brutos, labels, manifesto, resultados, checkpoints ou auditorias já concluídas. Use saídas novas e identificáveis. Não remova dados locais ignorados pelo Git.
-- A correção histórica `fix_cristina_filenames.py` é condicional: execute a inspeção primeiro e só aplique se a mesma inconsistência estiver presente e a intervenção for autorizada.
 - Mantenha IDs semânticos e geometria das caixas: a conversão Generic unifica classes sem alterar bounding boxes. Preserve a proveniência por partida e família de cena.
 - Dados e pesos dependem de acesso autorizado. Não publique vídeos, imagens, credenciais, tokens, chaves ou informações privadas; não atribua licença sem decisão expressa. Respeite `.gitignore` e não force a inclusão de dados e pesos.
 
@@ -72,13 +71,13 @@ O SHA-256 esperado do manifesto deve ser obtido do próprio `scripts/audit_v01_i
 
 ## 5. Organização e fluxo de trabalho
 
-- `scripts/`: 18 scripts científicos; mantenha caminhos e interfaces CLI para preservar dependências históricas.
+- `scripts/`: 14 scripts científicos; mantenha caminhos e interfaces CLI para preservar dependências históricas.
 - `tests/`: testes automatizados do pipeline e da produção de artefatos.
 - `experiments/v01/`: referências científicas versionadas.
 - `docs/`: guias de obtenção dos dados e reprodução.
 - `runs/` e dados locais: artefatos gerados, ignorados pelo Git.
 
-Leia o catálogo em `scripts/README.md` antes de executar. O fluxo é auditoria/preparação → treino → validação e avaliação CPU → auditoria independente → recuperação de predições/auditoria complementar → análises, fichas e exportação. Alguns scripts consomem resultados de outros e exigem caminhos de saída específicos: confira os argumentos reais e os marcadores de procedência. O script `corrigir_figura_02.py` é uma correção histórica de apresentação, não etapa obrigatória do experimento.
+Leia o catálogo em `scripts/README.md` antes de executar. O fluxo é auditoria/preparação → treino → validação e avaliação CPU → auditoria independente → recuperação de predições/auditoria complementar → análises e fichas. Alguns scripts consomem resultados de outros e exigem caminhos de saída específicos: confira os argumentos reais e os marcadores de procedência.
 
 ## 6. Regras para alterações futuras
 

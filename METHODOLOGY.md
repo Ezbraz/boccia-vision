@@ -43,7 +43,7 @@ As anotações originais e as imagens devem ser preservadas. O clone Git não co
 
 ## 3. Auditoria, divisão e composição dos conjuntos
 
-O script `scripts/audit_boccia_v01.py` inventaria imagens, anotações e grupos, registra dimensões e hashes e identifica duplicatas e candidatos a similaridade perceptual. As decisões de procedência e similaridade são insumos da preparação; a similaridade automatizada, por si só, não comprova independência semântica. O script `fix_cristina_filenames.py` registra a correção histórica de 48 nomes afetados pela codificação do rclone; não deve ser reaplicado automaticamente a um acervo já corrigido.
+O script `scripts/audit_boccia_v01.py` inventaria imagens, anotações e grupos, registra dimensões e hashes e identifica duplicatas e candidatos a similaridade perceptual. As decisões de procedência e similaridade são insumos da preparação; a similaridade automatizada, por si só, não comprova independência semântica. A correção histórica de 48 nomes afetados pelo rclone permanece registrada na tag v1.0.0.
 
 A preparação `scripts/prepare_experiment_v01.py` fixa a semente 42, separa grupos por procedência, seleciona as imagens dos treinamentos e materializa a estrutura `data/processed/experiment_v01_seed42/`. As decisões sobre independência e a exceção de aparência devem ser confirmadas antes da materialização (`--apply --confirm-provenance`). O manifesto de referência é [`experiments/v01/boccia_v01_split_seed42.csv`](experiments/v01/boccia_v01_split_seed42.csv).
 

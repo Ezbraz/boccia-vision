@@ -53,7 +53,7 @@ Get-FileHash experiments/v01/boccia_v01_split_seed42.csv -Algorithm SHA256
 
 O hash esperado do manifesto versionado é `bae97a7124b928d527b4d2be450ae88195dcd56d830d431e2aaee41021cd1609`. A auditoria completa também exige dados processados Generic e Color e os registros dos 30 treinamentos Generic. Em uma instalação apenas com os dados brutos, não se espera aprovação integral dessa auditoria. A comparação dos labels com os ZIPs atuais não constitui prova independente dos bytes históricos dos labels.
 
-Se for preciso auditar o acervo bruto, use `scripts/audit_boccia_v01.py` (consulte `--help`; a execução grava relatórios). Faça uma nova auditoria em saída separada para preservar a anterior. `fix_cristina_filenames.py` é uma correção histórica específica de nomes escapados pelo rclone, não um passo obrigatório de toda instalação. Execute sua prévia e só aplique a correção caso o problema original seja confirmado.
+Se for preciso auditar o acervo bruto, use `scripts/audit_boccia_v01.py` (consulte `--help`; a execução grava relatórios). Faça uma nova auditoria em saída separada para preservar a anterior.
 
 ## 4. Proteção dos dados
 

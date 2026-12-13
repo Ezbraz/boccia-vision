@@ -9,7 +9,7 @@ A suíte usa `unittest` e contém sete módulos de testes:
 | `test_generate_analysis_v01.py` | Análises comparativas |
 | `test_generate_dataset_analysis_v01.py` | Caracterização dos datasets |
 | `test_generate_extended_analysis_v01.py` | Análises estendidas e validação de insumos |
-| `test_generate_model_cards.py` | Fichas individuais e exportação de representações |
+| `test_generate_model_cards.py` | Fichas individuais e apêndice |
 | `test_recover_predictions_batch_v01.py` | Recuperação e consolidação em lote |
 
 Execute na raiz do repositório, com o ambiente compatível:

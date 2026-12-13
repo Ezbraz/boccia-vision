@@ -1,6 +1,6 @@
 # Scripts — Boccia Vision 01
 
-Este diretório reúne os 18 scripts do experimento V01 de detecção de bolas de bocha paralímpica. O fluxo cobre preparação dos dados, treinamento, avaliação independente, auditoria, recuperação de predições e produção de representações científicas.
+Este diretório reúne os 14 scripts do experimento V01 de detecção de bolas de bocha paralímpica. O fluxo cobre preparação dos dados, treinamento, avaliação independente, auditoria, recuperação de predições e produção de representações científicas.
 
 O artigo analisa **30 modelos Generic**: três composições de treinamento (real, sintética e híbrida), duas condições de aumento de dados e cinco sementes (42, 123, 2026, 13 e 18). O código também mantém o suporte a Color onde implementado; esse suporte não implica que os resultados Color façam parte do artigo.
 
@@ -18,12 +18,11 @@ O diretório `runs/` e os datasets locais não são fornecidos pelo clone Git. �
 
 ## 2. Catálogo dos scripts
 
-### 2.1. Preparação e integridade dos dados (4)
+### 2.1. Preparação e integridade dos dados (3)
 
 | Script | Responsabilidade | Entradas principais | Saídas principais |
 |---|---|---|---|
 | [`audit_boccia_v01.py`](audit_boccia_v01.py) | Inventário e auditoria dos dados reais e sintéticos; identificação de duplicidades e similaridades | `data/roboflow/real_v01/`, `data/roboflow/synthetic_v01/` | `data/processed/audit_v01/`: inventário, candidatos a similaridade, grupos de duplicatas e relatório |
-| [`fix_cristina_filenames.py`](fix_cristina_filenames.py) | Correção histórica dos nomes de 48 imagens Cristina afetados pela codificação do rclone | Inventário da auditoria V01 e imagens reais originais | Nomes corrigidos somente com `--apply`; prévia sem esse argumento |
 | [`prepare_experiment_v01.py`](prepare_experiment_v01.py) | Materialização das divisões fixas com semente 42 e das três composições | Relatórios da auditoria e ZIPs originais de anotações YOLO | `data/processed/experiment_v01_seed42/`, com manifesto, imagens, labels e YAMLs |
 | [`audit_v01_integrity.py`](audit_v01_integrity.py) | Verificação de integridade do experimento congelado | Manifesto versionado, dados processados, arquivos de anotação e registros de execução | Diagnóstico de integridade no terminal |
 
@@ -53,7 +52,7 @@ Os identificadores internos históricos, como `operational`, `validation_optimal
 
 O “piloto” de recuperação de predições é uma etapa técnica do V01, não o experimento piloto de treinamento removido do repositório. Seus parâmetros e caminhos permanecem válidos.
 
-### 2.5. Análises e representações científicas (7)
+### 2.5. Análises e representações científicas (4)
 
 | Script | Responsabilidade | Entradas principais | Saídas principais |
 |---|---|---|---|
@@ -61,11 +60,8 @@ O “piloto” de recuperação de predições é uma etapa técnica do V01, nã
 | [`generate_model_cards.py`](generate_model_cards.py) | Fichas A4 individuais e apêndice com identificação em português, numeração fixa e navegação PDF (layout editorial V04) | Histórico de treino, manifesto, auditorias e transcrição das matrizes originais | `runs/model_cards_v01/<geração>/`: PDF, PNG, apêndice e registros de rastreabilidade |
 | [`generate_analysis_v01.py`](generate_analysis_v01.py) | Análise comparativa de desempenho, métricas e curvas | Histórico, manifesto e auditorias | `runs/analysis_v01/<geração>/` |
 | [`generate_extended_analysis_v01.py`](generate_extended_analysis_v01.py) | Análises complementares de aumento de dados, generalização, localização, objetos pequenos e exemplos qualitativos | Resultados e auditorias, predições recuperadas e insumos adicionais conforme a representação | `runs/extended_analysis_v01/<geração>/` |
-| [`export_representations_review.py`](export_representations_review.py) | Empacotamento das representações para revisão, preservando PDFs originais | Gerações existentes de análises e fichas | `runs/review_exports/<geração>/`: ZIPs e manifestos de exportação |
-| [`export_presentation_figures_v01.py`](export_presentation_figures_v01.py) | Seleção e empacotamento de figuras para apresentação/impressão | Pastas de análises geradas | `runs/presentation_v01/Boccia_Vision_Generic_V01_Figuras_Impressao.zip` por padrão |
-| [`corrigir_figura_02.py`](corrigir_figura_02.py) | Correção histórica do pacote de impressão da Figura 02 | ZIP de impressão e PDF de referência de uma geração específica | Novo ZIP com sufixo `_CORRIGIDO`, sem substituir o original |
 
-O último script depende de um caminho datado de uma geração anterior; não é necessário para gerar novas análises. As opções `--pilot` e `--revision-pilot` dos geradores são modos de amostragem gráfica do próprio V01.
+As opções `--pilot` e `--revision-pilot` dos geradores são modos de amostragem gráfica do próprio V01.
 
 ## 3. Ordem lógica de reprodução
 
@@ -86,7 +82,6 @@ flowchart TD
     J --> L
     E --> L
     K --> L
-    L --> M[Exportação das representações]
 ```
 
 ### 3.1. Dados
@@ -140,14 +135,12 @@ Prévia das entradas e saídas, sem gerar figuras:
 
 Para gerar as representações, retire `--dry-run` após conferir a cobertura dos dados. Para o apêndice Generic completo, são esperadas 30 fichas e duas páginas iniciais. Os nomes de arquivos e identificadores computacionais são mantidos mesmo quando os títulos editoriais estão em português. As análises qualitativas completas podem exigir as predições recuperadas e a seleção original aprovada.
 
-### 3.5. Exportação e verificação
+### 3.5. Verificação
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/export_presentation_figures_v01.py --dry-run
 .\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-`export_representations_review.py` é uma rotina de exportação de gerações existentes, não uma etapa de inferência. Consulte seu código antes de executar: a seleção de gerações e a configuração de saída são definidas nele.
 
 ## 4. Rastreabilidade
 

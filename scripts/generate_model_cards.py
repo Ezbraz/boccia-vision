@@ -9,6 +9,8 @@ from datetime import datetime
 from functools import lru_cache
 import hashlib
 import json
+from io import BytesIO
+from textwrap import wrap
 import math
 from pathlib import Path, PureWindowsPath
 
@@ -16,6 +18,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = 'v01'
+LAYOUT_VERSION = 'V04'
 MODES = ('generic', 'color')
 SOURCES = {'real': ('Real', '#2563EB'), 'synthetic': ('Synthetic', '#D97706'),
            'hybrid': ('Hybrid', '#0D9488')}
@@ -28,8 +31,13 @@ TRAIN_METRICS = ('metrics/precision(B)', 'metrics/recall(B)', *AP)
 OPERATING = ('precision_at_conf', 'recall_at_conf', 'f1_at_conf')
 TEST_METRICS = (*OPERATING, 'map50_baseline', 'map50_95_baseline')
 SETTINGS = ('imgsz', 'batch', 'patience', 'optimizer', 'lr0', 'epochs')
-CURVES = {'BoxP_curve.png': 'Precision × Confidence', 'BoxR_curve.png': 'Recall × Confidence',
-          'BoxF1_curve.png': 'F1 × Confidence', 'BoxPR_curve.png': 'Precision × Recall'}
+CURVES = {'BoxP_curve.png': 'Precisão × Confiança', 'BoxR_curve.png': 'Recall × Confiança',
+          'BoxF1_curve.png': 'F1-score × Confiança', 'BoxPR_curve.png': 'Precisão × Recall'}
+SOURCE_LABELS = {'real': 'real', 'synthetic': 'sintético', 'hybrid': 'híbrido'}
+AUG_LABELS = {'off': 'sem aumento de dados', 'on': 'com aumento de dados'}
+MODE_LABELS = {'generic': 'Detecção genérica', 'color': 'Detecção por cor'}
+TEST_LABELS = {'test_real': 'Teste real', 'test_p1p2': 'Teste da partida local',
+               'test_synthetic': 'Teste sintético', 'test_blue': 'Teste de variação de aparência*'}
 MATCHING = 'ultralytics_8_4_216_confidence_greedy_v1'
 APPENDICES = {'generic': 'Apendice_A_Generic.pdf', 'color': 'Apendice_B_Color.pdf'}
 MATRIX_TRANSCRIPTIONS = ROOT / 'experiments/v01/generic_original_confusion_matrices.csv'
@@ -671,13 +679,24 @@ def show_image(fig, path, rect):
         ax.text(.5, .5, 'Imagem indisponível', ha='center', va='center', fontsize=7)
 
 
+def card_title(card):
+    return f'Modelo {SOURCE_LABELS[card.source]} {AUG_LABELS[card.augmentation]} - Semente {card.seed}'
+
+
+def card_number(card):
+    """Numeração estável mesmo em gerações parciais."""
+    index = (tuple(SOURCES).index(card.source) * len(AUGS) + AUGS.index(card.augmentation)) * len(SEEDS)
+    prefix = 'A' if card.mode == 'generic' else 'B'
+    return f'{prefix}{index + SEEDS.index(card.seed) + 1:02d}'
+
+
 def draw_card(card, generation_id, date, loss_limits):
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
     from matplotlib.patches import Rectangle
 
     fig = Figure(figsize=(210 / 25.4, 297 / 25.4), facecolor='white')
-    origin, accent = SOURCES[card.source]
+    _, accent = SOURCES[card.source]
     ink, muted, border = '#0F172A', '#475569', '#CBD5E1'
 
     def label(x, y, value, size=8, *, color=ink, bold=False, align='left'):
@@ -693,9 +712,21 @@ def draw_card(card, generation_id, date, loss_limits):
 
     fig.add_artist(Rectangle((.05, .968), .90, .004, color=accent, transform=fig.transFigure))
     label(.05, .951, 'A  Identificação', 8, color=accent, bold=True)
-    label(.05, .925, card.name, 17, bold=True)
-    label(.05, .901, f'{shown(card.architecture or None)}   /   {card.mode.title()}   /   {origin}   /   '
-                     f'Augmentation {card.augmentation.upper()}   /   Seed {card.seed}   /   Experimento {VERSION}', 9)
+    label(.95, .960, card_number(card), 9, color=muted, bold=True, align='right')
+    title = card_title(card)
+    from matplotlib.textpath import TextPath
+    from matplotlib.font_manager import FontProperties
+    size = 17
+    available = fig.get_figwidth() * 72 * .89
+    width = TextPath((0, 0), title, size=size,
+                     prop=FontProperties(family='DejaVu Sans', weight='bold')).get_extents().width
+    if width > available:
+        size *= available / width
+    label(.05, .925, title, size, bold=True)
+    architecture = shown(card.architecture or None)
+    if architecture.upper() == 'YOLO26S':
+        architecture = 'YOLO26s'
+    label(.05, .901, f'{architecture}   /   {MODE_LABELS[card.mode]}   /   Experimento {VERSION.upper()}', 9)
 
     section(.873, 'B  Configuração e caracterização')
     executed, selected = card.epochs, card.peak.get('epoch')
@@ -717,17 +748,17 @@ def draw_card(card, generation_id, date, loss_limits):
     label(.50, .804, f'Validação  {shown(validation[0])} imagens · {shown(validation[1])} instâncias')
 
     section(.779, 'C  Indicadores de desempenho')
-    names = ('Precision', 'Recall', 'mAP50', 'mAP50–95', 'Δ mAP', 'F1 suavizado', 'Conf. do pico')
+    names = ('Precisão', 'Recall', 'mAP50', 'mAP50–95', 'Δ mAP', 'F1-score suavizado', 'Limiar de validação')
     metrics = [card.peak.get(key) for key in TRAIN_METRICS]
     difference = map_gap(card.peak)
-    gap = '—' if difference is None else f'{difference:.2f} pp'.replace('.', ',')
+    gap = '—' if difference is None else f'{difference:.2f}'.replace('.', ',') + ' p.p.'
     values = [*(pct(v) for v in metrics), gap, pct(card.validation.get('f1_curve_peak')),
-              pct(card.validation.get('peak_confidence'))]
+              pct(card.validation.get('optimal_conf'))]
     for i, (title, value) in enumerate(zip(names, values)):
         x = .05 + i * .90 / len(names)
         label(x, .756, value, 12, bold=True)
         label(x, .739, title, 7, color=muted)
-    label(.05, .723, 'Precision, Recall e mAP na melhor época. F1 suavizado e confiança vêm da auditoria de validação.',
+    label(.05, .723, 'Precisão, recall e mAP na melhor época. F1-score suavizado e limiar de validação vêm da auditoria de validação.',
           7, color=muted)
 
     label(.05, .704, MAP_GAP_LEGEND, 7, color=muted)
@@ -743,7 +774,7 @@ def draw_card(card, generation_id, date, loss_limits):
 
     section(.402, 'F  Matrizes de confusão absolutas')
     label(.265, .382, 'Original do treinamento', 8, bold=True, align='center')
-    label(.735, .382, 'Operacional · validação', 8, bold=True, align='center')
+    label(.735, .382, 'Validação com limiar individual', 8, bold=True, align='center')
     original = card.original_matrix
     if card.mode == 'generic':
         confusion_table(fig, .265, original, border)
@@ -758,29 +789,32 @@ def draw_card(card, generation_id, date, loss_limits):
     confusion_table(fig, .735, operational, border)
     label(.735, .291, confusion_counts(operational), 7, align='center')
     if operational:
-        confidence, iou = (pct(operational[k]) for k in ('confidence', 'match_iou'))
+        confidence = pct(operational['confidence'])
+        iou = f'{number(operational["match_iou"], fraction=True):.2f}'.replace('.', ',')
         precision, recall, f1 = (pct(operational[k]) for k in OPERATING)
-        label(.735, .275, f'Conf. {confidence}   ·   IoU {iou}', 7, align='center')
-        label(.735, .260, f'Precision {precision}   ·   Recall {recall}   ·   F1 {f1}',
+        label(.735, .275, f'Conf. {confidence}   ·   Pareamento: IoU > {iou}', 7, align='center')
+        label(.735, .260, f'Precisão {precision}   ·   Recall {recall}   ·   F1-score {f1}',
               7, align='center')
     else:
         label(.735, .275, 'Auditoria de validação indisponível', 7, color=muted, align='center')
 
     section(.240, 'G  Resultados dos testes')
     columns = (.05, .31, .44, .555, .66, .79, .94)
-    headers = ('Dataset', 'Imagens', 'Precision op.', 'Recall op.', 'F1 op.', 'mAP50', 'mAP50–95')
+    headers = ('Conjunto de teste', 'Imagens', 'Precisão¹', 'Recall¹', 'F1-score¹', 'mAP50', 'mAP50–95')
     for x, title in zip(columns, headers):
         label(x, .221, title, 7.2, bold=True, align='left' if x == columns[0] else 'right')
-    for i, (test, title) in enumerate(TESTS.items()):
+    for i, (test, title) in enumerate(TEST_LABELS.items()):
         row = card.tests.get(test, {})
         y = .202 - i * .017
         images = row.get('images', card.counts.get(test, (None,))[0])
-        label(columns[0], y, title if row else f'{title} · pendente', 7.4)
+        label(columns[0], y, title if row else f'{title}†', 7.4)
         for x, value in zip(columns[1:], [shown(images), *(pct(row.get(k)) for k in TEST_METRICS)]):
             label(x, y, value, 7.4, align='right')
         rule(y - .008)
-    label(.05, .135, 'Métricas operacionais no limiar da validação. mAP da avaliação baseline da auditoria corrigida.',
-          7, color=muted)
+    label(.05, .135, '¹ Métricas calculadas com o limiar de confiança definido na validação. mAP da avaliação experimental final, com confiança inicial de 0,001.',
+          6.6, color=muted)
+    if any(not card.tests.get(test) for test in TESTS):
+        label(.95, .120, '† Pendente', 7, color=muted, align='right')
     label(.05, .120, '* Avaliação complementar de mudança de aparência, com limitação de independência espacial.',
           7, color=muted)
 
@@ -878,8 +912,98 @@ def summary_row(card, target, date):
     )
 
 
+def appendix_front(mode, selected, date, *, guide=False):
+    """Páginas iniciais A4, coerentes com a seleção efetivamente gerada."""
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+    fig = Figure(figsize=(210 / 25.4, 297 / 25.4), facecolor='white')
+    prefix = 'A' if mode == 'generic' else 'B'
+    ink, muted, accent = '#0F172A', '#475569', '#2563EB'
+
+    def label(y, value, size=11, bold=False, color=ink, x=.08):
+        fig.text(x, y, value, ha='left', va='top', fontsize=size,
+                 fontfamily='DejaVu Sans', weight='bold' if bold else 'normal', color=color)
+
+    def paragraph(y, value, width=86, size=10):
+        lines = wrap(value, width=width, break_long_words=False, break_on_hyphens=False)
+        label(y, '\n'.join(lines), size=size)
+        return y - len(lines) * .019 - .019
+
+    fig.add_artist(Rectangle((.08, .95), .84, .004, color=accent, transform=fig.transFigure))
+    if not guide:
+        label(.925, 'BOCCIA VISION  /  EXPERIMENTO V01', 10, True, accent)
+        label(.845, f'APÊNDICE {prefix}', 31, True)
+        label(.765, 'Fichas individuais dos modelos\nexperimentais', 22, True)
+        y = paragraph(.655, 'Boccia Vision: uma análise da contribuição de dados sintéticos para a detecção de bolas de bocha paralímpica.')
+        label(y, 'Eduardo Alves Braz de Medeiros', 11, True)
+        y = paragraph(y - .055, f'Este apêndice reúne {len(selected)} ficha(s) de {MODE_LABELS[mode].lower()} do experimento Boccia Vision 1.0. A numeração é fixa por composição, condição e semente.')
+        complete = len(selected) == len(SOURCES) * len(AUGS) * len(SEEDS)
+        if not complete or any(c.status != 'Completa' for c in selected):
+            y = paragraph(y, 'Seleção parcial ou preliminar: as fichas ausentes ou incompletas não representam resultados adicionais.')
+        for source in SOURCES:
+            group = [c for c in selected if c.source == source]
+            if group:
+                ids = [card_number(c) for c in group]
+                if len(group) == len(AUGS) * len(SEEDS):
+                    id_text = f'{ids[0]}–{ids[-1]}'
+                else:
+                    id_text = f'{len(group)} ficha(s)'
+                label(y, id_text, 12, True, SOURCES[source][1])
+                label(y, f'{SOURCE_LABELS[source].capitalize()}', 11, x=.32)
+                y -= .048
+    else:
+        label(.925, f'APÊNDICE {prefix}  /  GUIA DE INTERPRETAÇÃO', 10, True, accent)
+        label(.865, 'Como interpretar as fichas', 24, True)
+        sections = [
+            ('A–B | Identificação e configuração', 'Cada ficha identifica uma execução individual: composição, aumento de dados e semente. Os parâmetros e contagens vêm dos registros experimentais.'),
+            ('C | Indicadores de desempenho', 'Precisão, recall e mAP referem-se à melhor época (maior mAP50–95). O F1-score suavizado e o limiar individual vêm da auditoria de validação; o F1 por contagens pode diferir do pico suavizado. Δ mAP é mAP50 menos mAP50–95, em p.p.'),
+            ('D–E | Curvas', 'Evolução das perdas e do mAP, além das curvas de precisão, recall, F1-score e precisão–recall. A linha tracejada indica a melhor época por mAP50–95. As imagens originais das curvas são preservadas.'),
+            ('F | Matrizes de confusão', 'TP: verdadeiros positivos; FP: falsos positivos; FN: falsos negativos. A matriz original não é diretamente comparável à auditada, pois os parâmetros originais de confiança e IoU não foram verificados. A matriz auditada informa o limiar individual e o critério de pareamento.'),
+            ('G | Resultados dos testes', 'Precisão, recall e F1-score (¹) são calculados com o limiar definido na validação, sem reajuste nos testes. mAP corresponde à avaliação experimental final na confiança inicial de 0,001. Teste de variação de aparência: independência espacial limitada.'),
+            ('Rastreabilidade e leitura', 'O rodapé mantém o identificador computacional original. Os marcadores do PDF permitem localizar composição, condição e semente. Consulte generation_config.json para fontes, ordem e hashes.'),
+        ]
+        y = .795
+        for title, body in sections:
+            label(y, title, 11, True, accent)
+            y = paragraph(y - .029, body, width=93, size=9.3)
+    label(.055, f'Boccia Vision 1.0  /  Apêndice {prefix}  /  Versão editorial {LAYOUT_VERSION}  /  {date}', 8, color=muted)
+    return fig
+
+
+def assemble_appendix(target, mode, selected, date):
+    """Reúne as fichas individuais, sem rasterizá-las, e cria os marcadores."""
+    import fitz
+
+    with fitz.open() as document:
+        for guide in (False, True):
+            page = appendix_front(mode, selected, date, guide=guide)
+            with BytesIO() as buffer:
+                page.savefig(buffer, format='pdf')
+                with fitz.open(stream=buffer.getvalue(), filetype='pdf') as opening:
+                    document.insert_pdf(opening)
+            page.clear()
+        toc = [[1, f'Identificação do Apêndice {"A" if mode == "generic" else "B"}', 1],
+               [1, 'Guia de interpretação', 2]]
+        last_source = last_aug = None
+        for card in selected:
+            page_number = len(document) + 1
+            if card.source != last_source:
+                toc.append([1, SOURCE_LABELS[card.source].capitalize(), page_number])
+                last_source, last_aug = card.source, None
+            if card.augmentation != last_aug:
+                toc.append([2, AUG_LABELS[card.augmentation].capitalize(), page_number])
+                last_aug = card.augmentation
+            toc.append([3, f'{card_number(card)} — {card_title(card)}', page_number])
+            pdf, _ = output_paths(target, card)
+            with fitz.open(pdf) as individual:
+                check(len(individual) == 1, f'Ficha com número inesperado de páginas: {card.name}')
+                document.insert_pdf(individual)
+        document.set_toc(toc)
+        document.save(target / APPENDICES[mode], garbage=3, deflate=True)
+
+
 def generate(target, args, cards, chosen, timestamp):
-    from matplotlib.backends.backend_pdf import PdfPages
+    import fitz  # Dependência do PDF, antes de criar arquivos.
     from matplotlib import rc_context
 
     target.mkdir(parents=True, exist_ok=False)
@@ -905,25 +1029,26 @@ def generate(target, args, cards, chosen, timestamp):
             selected = [card for card in chosen if card.mode == mode]
             if not selected:
                 continue
-            with PdfPages(target / APPENDICES[mode]) as appendix:
-                for card in selected:
-                    pdf, png = output_paths(target, card)
-                    page = None
-                    try:
-                        page = draw_card(card, target.name, date, loss_limits)
-                        page.savefig(pdf, dpi=args.dpi)
-                        page.savefig(png, dpi=args.dpi)
-                        appendix.savefig(page, dpi=args.dpi)
-                    except (OSError, ValueError, RuntimeError) as exc:
-                        errors.append({'run': card.name, 'error': str(exc)})
-                        pdf.unlink(missing_ok=True)
-                        png.unlink(missing_ok=True)
-                    else:
-                        rendered.append(card)
-                        print(f'Gerada: {pdf}')
-                    finally:
-                        if page is not None:
-                            page.clear()
+            for card in selected:
+                pdf, png = output_paths(target, card)
+                page = None
+                try:
+                    page = draw_card(card, target.name, date, loss_limits)
+                    page.savefig(pdf, dpi=args.dpi)
+                    page.savefig(png, dpi=args.dpi)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    errors.append({'run': card.name, 'error': str(exc)})
+                    pdf.unlink(missing_ok=True)
+                    png.unlink(missing_ok=True)
+                else:
+                    rendered.append(card)
+                    print(f'Gerada: {pdf}')
+                finally:
+                    if page is not None:
+                        page.clear()
+            successful = [c for c in rendered if c.mode == mode]
+            if successful:
+                assemble_appendix(target, mode, successful, date)
     summaries = [summary_row(card, target, date) for card in rendered]
     columns = list(summaries[0]) if summaries else list(summary_row(cards[0], target, date))
     out_csv(target / 'model_cards_summary.csv', summaries, columns)
@@ -943,11 +1068,12 @@ def generate(target, args, cards, chosen, timestamp):
     out_json(target / 'errors.json', errors)
     source_files = {path for card in cards for path in card.files if path.is_file()}
     out_json(target / 'generation_config.json', dict(
-        version=VERSION, generation_id=target.name, generated=timestamp.isoformat(),
+        version=VERSION, layout_version=LAYOUT_VERSION, generation_id=target.name, generated=timestamp.isoformat(),
+        appendix_cards={c.name: card_number(c) for c in rendered},
         matching_algorithm=MATCHING, cli=vars(args), order=[c.name for c in rendered],
         loss_axis_limits=loss_limits,
         training_reference='Primeira época com o maior mAP50–95 em results.csv',
-        test_metrics='Operacionais no validation_optimal; mAP do baseline; CPU só para verificação.',
+        test_metrics='Precisão, recall e F1-score com limiar de validação (validation_optimal); mAP da avaliação experimental final; CPU só para verificação.',
         source_sha256={str(path): sha(path) for path in sorted(source_files)},
         sources_by_run={card.name: sorted(map(str, card.files)) for card in cards},
     ))

@@ -104,7 +104,13 @@ class ModelCardsTests(unittest.TestCase):
         figure = cards.draw_card(card, 'test', '2026-12-01', {})
         text = {obj.get_text() for obj in figure.texts}
         self.assertIn(cards.MAP_GAP_LEGEND, text)
-        self.assertIn('20,00 pp', text)
+        self.assertIn('20,00 p.p.', text)
+        self.assertIn('Modelo híbrido com aumento de dados - Semente 42', text)
+        self.assertIn('A26', text)
+        self.assertIn('Precisão', text)
+        self.assertIn('Precisão¹', text)
+        self.assertIn('Validação com limiar individual', text)
+        self.assertIn('Limiar de validação', text)
         self.assertAlmostEqual(cards.map_gap(card.peak), 20)
         self.assertIsNone(cards.map_gap({}))
         tables = [table for ax in figure.axes for table in ax.tables]
@@ -268,7 +274,18 @@ class ModelCardsTests(unittest.TestCase):
         config = cards.read_json(generation / 'generation_config.json')
         self.assertEqual(config['order'], names)
         appendix = generation / cards.APPENDICES['generic']
-        self.assertEqual(pages(appendix), 2)
+        import fitz
+        with fitz.open(appendix) as doc:
+            self.assertEqual(len(doc), 4)
+            toc = doc.get_toc()
+            self.assertEqual(len(toc), 6)
+            self.assertEqual(toc[-2][2], 3)
+            self.assertEqual(toc[-1][2], 4)
+            self.assertTrue(toc[-2][1].startswith('A26'))
+            self.assertTrue(toc[-1][1].startswith('A27'))
+            self.assertIn('APÊNDICE A', doc[0].get_text())
+            self.assertIn('Como interpretar as fichas', doc[1].get_text())
+        self.assertEqual(config['layout_version'], 'V04')
         self.assertEqual([r['run'] for r in cards.read_csv(generation / 'model_cards_summary.csv')], names)
         self.assertEqual([r['status'] for r in cards.read_csv(generation / 'coverage.csv')], ['Preliminar'] * 2)
         for name in names:
